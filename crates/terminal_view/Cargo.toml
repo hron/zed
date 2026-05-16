@@ -19,6 +19,7 @@ doctest = false
 agent_settings.workspace = true
 anyhow.workspace = true
 async-recursion.workspace = true
+alacritty_terminal.workspace = true
 breadcrumbs.workspace = true
 collections.workspace = true
 db.workspace = true
@@ -57,5 +58,6 @@ remote = { workspace = true, features = ["test-support"] }
 release_channel.workspace = true
 rpc = { workspace = true, features = ["test-support"] }
 semver.workspace = true
+tempfile.workspace = true
 terminal = { workspace = true, features = ["test-support"] }
 workspace = { workspace = true, features = ["test-support"] }
