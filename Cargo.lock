@@ -18792,6 +18792,7 @@ name = "terminal_view"
 version = "0.1.0"
 dependencies = [
  "agent_settings",
+ "alacritty_terminal",
  "anyhow",
  "async-recursion",
  "breadcrumbs",
@@ -18819,6 +18820,7 @@ dependencies = [
  "shellexpand",
  "shlex 2.0.1",
  "task",
+ "tempfile",
  "terminal",
  "theme",
  "theme_settings",

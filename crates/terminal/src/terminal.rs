@@ -1,6 +1,6 @@
 mod mappings;
 
-mod alacritty;
+pub mod alacritty;
 mod pty_info;
 pub mod terminal_settings;
 
@@ -30,7 +30,12 @@ use settings::Settings;
 use task::{HideStrategy, Shell, ShellKind, SpawnInTerminal};
 use terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape, TerminalSettings};
 use theme::{ActiveTheme, Theme};
-use util::{ResultExt as _, paths::PathStyle, truncate_and_trailoff};
+use urlencoding;
+use util::{
+    ResultExt as _,
+    paths::{PathStyle, PathWithPosition},
+    truncate_and_trailoff,
+};
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -1080,6 +1085,7 @@ impl TerminalBuilder {
             suppress_hyperlink_throttle_once: false,
             #[cfg(any(test, feature = "test-support"))]
             pty_write_log: Default::default(),
+            hint_state: None,
         };
 
         TerminalBuilder {
@@ -1383,6 +1389,7 @@ impl TerminalBuilder {
                 suppress_hyperlink_throttle_once: false,
                 #[cfg(any(test, feature = "test-support"))]
                 pty_write_log: Default::default(),
+                hint_state: None,
             };
 
             if !activation_script.is_empty() && no_task {
@@ -1508,6 +1515,87 @@ enum PtyResources {
     Released,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HintLabel {
+    Single(char),
+    Double(char, char),
+}
+
+/// Characters used for hint labels, ordered by ergonomics (home-row first).
+const HINT_CHARS: &[char] = &[
+    'j', 'f', 'k', 'd', 'l', 's', 'a', 'h', 'g', 'u', 'r', 'i', 'e', 'o', 'w', 'p', 'q', 't', 'y',
+    'z', 'n', 'v', 'm', 'c', 'x', 'b',
+];
+
+pub fn assign_hint_labels(count: usize) -> Vec<HintLabel> {
+    let n = HINT_CHARS.len();
+    if count <= n {
+        HINT_CHARS[..count]
+            .iter()
+            .map(|&c| HintLabel::Single(c))
+            .collect()
+    } else {
+        let cap = count.min(n * n);
+        // Column-major order: vary the first letter first so small sets of hints get
+        // maximally distinct first chars (e.g. 4 hints → jj, fj, kj, dj rather than
+        // all starting with 'j').
+        (0..cap)
+            .map(|i| HintLabel::Double(HINT_CHARS[i % n], HINT_CHARS[i / n]))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalHint {
+    pub label: HintLabel,
+    pub hyperlink: HyperlinkMatch,
+}
+
+impl TerminalHint {
+    pub fn position(&self) -> Point {
+        self.hyperlink.range.start()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalHintState {
+    pub hints: Vec<TerminalHint>,
+    pub input: String,
+    pub display_offset: usize,
+}
+
+impl TerminalHintState {
+    /// Returns hints that are still visible given the current typed input.
+    pub fn visible_hints(&self) -> Vec<&TerminalHint> {
+        match self.input.len() {
+            0 => self.hints.iter().collect(),
+            1 => {
+                let first = self.input.chars().next().unwrap();
+                self.hints
+                    .iter()
+                    .filter(|h| matches!(&h.label, HintLabel::Double(f, _) if *f == first))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns the hint whose label exactly matches `input`, if any.
+    pub fn find_match(&self, input: &str) -> Option<&TerminalHint> {
+        let mut chars = input.chars();
+        let first = chars.next()?;
+        match chars.next() {
+            None => self
+                .hints
+                .iter()
+                .find(|h| matches!(&h.label, HintLabel::Single(c) if *c == first)),
+            Some(second) => self.hints.iter().find(
+                |h| matches!(&h.label, HintLabel::Double(f, s) if *f == first && *s == second),
+            ),
+        }
+    }
+}
+
 enum TerminalType {
     Pty {
         resources: PtyResources,
@@ -1569,6 +1657,7 @@ pub struct Terminal {
     suppress_hyperlink_throttle_once: bool,
     #[cfg(any(test, feature = "test-support"))]
     pty_write_log: std::cell::RefCell<Vec<Vec<u8>>>,
+    hint_state: Option<TerminalHintState>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1756,6 +1845,7 @@ impl Terminal {
                 if columns_changed {
                     self.reset_cwd_history();
                 }
+                self.hint_state = None;
                 // If there are matches we need to emit a wake up event to
                 // invalidate the matches and recalculate their locations
                 // in the new terminal layout
@@ -2458,7 +2548,54 @@ impl Terminal {
         }
     }
 
-    pub fn try_keystroke(&mut self, keystroke: &Keystroke, option_as_meta: bool) -> bool {
+    fn hint_mode_keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        if !self.hint_mode_enabled() {
+            return;
+        }
+        if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+            return;
+        }
+
+        match keystroke.key.as_str() {
+            "escape" => self.set_hint_state(None),
+            "backspace" => {
+                if let Some(state) = self.hint_state_mut() {
+                    state.input.pop();
+                }
+            }
+            _ => {
+                if keystroke.key.chars().count() != 1 {
+                    return;
+                }
+                let ch = keystroke.key.chars().next().expect("must be just one char");
+                let state = self.hint_state_mut().expect("hint mode must be active");
+
+                state.input.push(ch);
+                if let Some(matched) = state.find_match(&state.input).cloned() {
+                    self.set_hint_state(None);
+                    let history_size = history_size(&self.term.lock_unfair());
+                    self.process_hyperlink(matched.hyperlink, true, history_size, cx);
+                    return;
+                }
+                if state.input.len() >= 2 || state.visible_hints().is_empty() {
+                    self.set_hint_state(None);
+                }
+            }
+        }
+        return;
+    }
+
+    pub fn try_keystroke(
+        &mut self,
+        keystroke: &Keystroke,
+        option_as_meta: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.hint_mode_enabled() {
+            self.hint_mode_keystroke(keystroke, cx);
+            return true;
+        }
+
         if self.vi_mode_enabled {
             self.vi_motion(keystroke);
             return true;
@@ -2506,15 +2643,17 @@ impl Terminal {
             self.process_terminal_event(&e, &mut terminal, mode, window, cx)
         }
 
-        self.last_content = make_content(&terminal, &self.last_content);
-        if self.last_content.grid_lines_change == GridLinesChange::Changed {
-            debug_assert!(self.last_content.last_hovered_word.is_none());
-            self.refresh_hovered_word(mode, window, cx);
+        if !self.hint_mode_enabled() {
+            self.last_content = make_content(&terminal, &self.last_content);
+            if self.last_content.grid_lines_change == GridLinesChange::Changed {
+                debug_assert!(self.last_content.last_hovered_word.is_none());
+                self.refresh_hovered_word(mode, window, cx);
 
-            // Because refresh_hovered_word() may result
-            // in new events, but will not trigger a repaint
-            if !self.events.is_empty() {
-                cx.emit(Event::Wakeup);
+                // Because refresh_hovered_word() may result
+                // in new events, but will not trigger a repaint
+                if !self.events.is_empty() {
+                    cx.emit(Event::Wakeup);
+                }
             }
         }
     }
@@ -2522,6 +2661,40 @@ impl Terminal {
     pub fn with_renderable_cells<R>(&self, f: impl for<'a> FnOnce(RenderableCells<'a>) -> R) -> R {
         let term = self.term.lock_unfair();
         f(renderable_cells(&term))
+    }
+
+    /// Collects hint targets (URLs and paths) visible in the current viewport.
+    pub fn collect_visible_hint_targets(&mut self) -> Vec<HyperlinkMatch> {
+        let term = self.term.lock_unfair();
+        let terminal_dir = self.working_directory();
+        let raw = alacritty::hyperlinks::find_visible_hint_targets(
+            &term,
+            &mut self.hyperlink_regex_searches,
+            self.path_style,
+        );
+        drop(term);
+        raw.into_iter()
+            .filter_map(|hyperlink| {
+                if hyperlink.is_url {
+                    Some(hyperlink)
+                } else {
+                    let path_with_position = PathWithPosition::parse_str(&hyperlink.text);
+                    let base_path = &path_with_position.path;
+                    let resolved = if base_path.is_absolute() {
+                        base_path.clone()
+                    } else if let Some(dir) = &terminal_dir {
+                        dir.join(base_path)
+                    } else {
+                        return None;
+                    };
+                    if resolved.exists() {
+                        Some(hyperlink)
+                    } else {
+                        None
+                    }
+                }
+            })
+            .collect()
     }
 
     pub fn get_content(&self) -> String {
@@ -3307,6 +3480,22 @@ impl Terminal {
         self.vi_mode_enabled
     }
 
+    pub fn hint_mode_enabled(&self) -> bool {
+        self.hint_state().is_some()
+    }
+
+    pub fn hint_state(&self) -> Option<&TerminalHintState> {
+        self.hint_state.as_ref()
+    }
+
+    fn hint_state_mut(&mut self) -> Option<&mut TerminalHintState> {
+        self.hint_state.as_mut()
+    }
+
+    pub fn set_hint_state(&mut self, state: Option<TerminalHintState>) {
+        self.hint_state = state;
+    }
+
     pub fn clone_builder(&self, cx: &App, cwd: Option<PathBuf>) -> Task<Result<TerminalBuilder>> {
         let working_directory = self.working_directory().or_else(|| cwd);
         self.clone_template().build(
@@ -4050,6 +4239,95 @@ mod tests {
         terminal
     }
 
+    fn default_path_hyperlink_regex_searches() -> RegexSearches {
+        let default_settings_content =
+            settings::parse_json_with_comments(&settings::default_settings()).unwrap();
+        let default_terminal_settings = TerminalSettings::from_settings(&default_settings_content);
+
+        RegexSearches::new(
+            default_terminal_settings
+                .path_hyperlink_regexes
+                .iter()
+                .map(String::as_str),
+            Duration::from_millis(1000),
+        )
+    }
+
+    #[gpui::test]
+    async fn test_hint_targets_drop_nonexistent_paths(cx: &mut TestAppContext) {
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.hyperlink_regex_searches = default_path_hyperlink_regex_searches();
+            // This path does not exist on disk — should be filtered out.
+            terminal.write_output(
+                b"thread 'tests::test_cd' (677969) panicked at src/definitely_does_not_exist.rs:115:9:",
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let targets = terminal.update(cx, |terminal, _| terminal.collect_visible_hint_targets());
+
+        let path_targets: Vec<_> = targets.iter().filter(|t| !t.is_url).collect();
+        assert!(
+            path_targets.is_empty(),
+            "expected no path hints for a non-existent file, got {path_targets:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_hint_targets_keep_existing_paths(cx: &mut TestAppContext) {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join("zed_hint_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("hint_target.rs");
+        {
+            let mut file = std::fs::File::create(&file_path).unwrap();
+            file.write_all(b"fn main() {}").unwrap();
+        }
+
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.hyperlink_regex_searches = default_path_hyperlink_regex_searches();
+            let output = format!("panicked at {}:42:7:", file_path.display());
+            terminal.write_output(output.as_bytes(), cx);
+        });
+        cx.run_until_parked();
+
+        let targets = terminal.update(cx, |terminal, _| terminal.collect_visible_hint_targets());
+
+        let path_targets: Vec<_> = targets.iter().filter(|t| !t.is_url).collect();
+        assert!(
+            !path_targets.is_empty(),
+            "expected a path hint for an existing file, got no path targets"
+        );
+
+        std::fs::remove_file(&file_path).ok();
+    }
+
     fn init_terminal_test_with_window<'a>(
         cx: &'a mut TestAppContext,
         initial_content: &[u8],
@@ -4461,8 +4739,12 @@ mod tests {
 
         let first_event = event_rx.recv().await.expect("No wakeup event received");
 
-        terminal.update(cx, |terminal, _| {
-            let success = terminal.try_keystroke(&Keystroke::parse("ctrl-d").unwrap(), false);
+        terminal.update(cx, |terminal, cx| {
+            let success = terminal.try_keystroke(&Keystroke::parse("ctrl-c").unwrap(), false, cx);
+            assert!(success, "Should have registered ctrl-c sequence");
+        });
+        terminal.update(cx, |terminal, cx| {
+            let success = terminal.try_keystroke(&Keystroke::parse("ctrl-d").unwrap(), false, cx);
             assert!(success, "Should have registered ctrl-d sequence");
         });
 
