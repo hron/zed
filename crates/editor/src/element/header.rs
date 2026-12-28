@@ -657,16 +657,25 @@ pub(super) fn buffer_header_card_bounds(
     origin: gpui::Point<Pixels>,
     width: Pixels,
     right_margin: Pixels,
+    right_margin_in_taffy_padding: bool,
     line_height: Pixels,
     split_side: Option<SplitSide>,
     window: &Window,
 ) -> Bounds<Pixels> {
     let snapped_origin_x = window.pixel_snap(origin.x);
     let snapped_origin_y = window.pixel_snap(origin.y);
-    let snapped_right = window.pixel_snap(origin.x + width);
-    let snapped_right_margin = match split_side {
-        Some(SplitSide::Left) => Pixels::ZERO,
-        None | Some(SplitSide::Right) => window.pixel_snap(right_margin),
+    // Inline single-pane headers apply `right_margin` as Taffy padding (pre-snapped before
+    // subtracting from width), whereas sticky headers and `SplitBufferHeadersElement` subtract
+    // `right_margin` from `available_width` before Taffy snaps the far edge.
+    let snapped_inner_width = match split_side {
+        Some(SplitSide::Left) => window.pixel_snap(width),
+        None | Some(SplitSide::Right) => {
+            if right_margin_in_taffy_padding {
+                (window.pixel_snap(width) - window.pixel_snap(right_margin)).max(Pixels::ZERO)
+            } else {
+                window.pixel_snap((width - right_margin).max(Pixels::ZERO))
+            }
+        }
     };
     let snapped_height = window.pixel_snap(FILE_HEADER_HEIGHT as f32 * line_height);
     let snapped_padding = window.pixel_snap(BUFFER_HEADER_PADDING.to_pixels(window.rem_size()));
@@ -679,7 +688,7 @@ pub(super) fn buffer_header_card_bounds(
         None | Some(SplitSide::Right) => snapped_padding,
     };
     let left = snapped_origin_x + left_padding;
-    let right = (snapped_right - snapped_right_margin - right_padding).max(left);
+    let right = (snapped_origin_x + snapped_inner_width - right_padding).max(left);
     Bounds {
         origin: point(left, snapped_origin_y + snapped_padding),
         size: size(

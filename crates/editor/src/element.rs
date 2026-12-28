@@ -3944,6 +3944,7 @@ impl EditorElement {
         gutter_hitbox: &Hitbox,
         line_height: Pixels,
         scroll_position: gpui::Point<ScrollOffset>,
+        raw_scroll_position: gpui::Point<ScrollOffset>,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         editor_margins: &EditorMargins,
         mut animation_occluders: Option<&mut SmallVec<[Bounds<Pixels>; 8]>>,
@@ -3977,22 +3978,42 @@ impl EditorElement {
             }
 
             if let Some(occluders) = animation_occluders.as_deref_mut()
-                && block.row.is_some()
+                && let Some(row) = block.row
             {
                 match block.occlusion {
                     BlockOcclusion::None => {}
                     BlockOcclusion::BufferHeader(size) => {
+                        // SplitBufferHeadersElement positions headers using the unsnapped
+                        // scroll position and pre-subtracts right_margin before Taffy layout.
+                        let header_origin = if self.split_side.is_some() {
+                            hitbox.origin
+                                + point(
+                                    block.x_offset,
+                                    Pixels::from(
+                                        (row.as_f64() - raw_scroll_position.y)
+                                            * ScrollPixelOffset::from(line_height),
+                                    ),
+                                )
+                        } else {
+                            origin
+                        };
                         occluders.push(header::buffer_header_card_bounds(
-                            origin,
+                            header_origin,
                             size.width,
                             editor_margins.right,
+                            self.split_side.is_none(),
                             line_height,
                             self.split_side,
                             window,
                         ));
                     }
                     BlockOcclusion::FullBounds(size) => {
-                        occluders.push(window.pixel_snap_bounds(Bounds { origin, size }));
+                        // `prepaint_as_root` snaps the element offset before adding Taffy's
+                        // local layout bounds (whose size is already snapped by `layout_as_root`).
+                        occluders.push(Bounds {
+                            origin: window.pixel_snap_point(origin),
+                            size,
+                        });
                     }
                 }
             }
@@ -9538,10 +9559,14 @@ impl Element for EditorElement {
                     );
 
                     let animation_settings = EditorSettings::get_global(cx).cursor_animation;
+                    let editor_read = self.editor.read(cx);
                     let collect_animation_constraints = !is_minimap
                         && animation_settings.enabled
                         && !animation_settings.trail
-                        && !cx.reduce_motion();
+                        && !cx.reduce_motion()
+                        && editor_read.is_focused(window)
+                        && editor_read.leader_id.is_none()
+                        && cursor_shape_supports_cursor_animation(editor_read.cursor_shape);
                     let blocks = (!is_minimap)
                         .then(|| {
                             window.with_element_namespace("blocks", |window| {
@@ -9837,6 +9862,7 @@ impl Element for EditorElement {
                         cx,
                     );
 
+                    let raw_scroll_position = snapshot.scroll_position();
                     let mut raw_animation_occluders = SmallVec::<[Bounds<Pixels>; 8]>::new();
                     window.with_element_namespace("blocks", |window| {
                         self.layout_blocks(
@@ -9845,6 +9871,7 @@ impl Element for EditorElement {
                             &gutter_hitbox,
                             line_height,
                             scroll_position,
+                            raw_scroll_position,
                             scroll_pixel_position,
                             &editor_margins,
                             collect_animation_constraints.then_some(&mut raw_animation_occluders),
@@ -9857,6 +9884,7 @@ impl Element for EditorElement {
                             &gutter_hitbox,
                             line_height,
                             scroll_position,
+                            raw_scroll_position,
                             scroll_pixel_position,
                             &editor_margins,
                             None,
@@ -10232,9 +10260,14 @@ impl Element for EditorElement {
                             top = top.max(bounds.origin.y + last.offset + line_height);
                         }
                         if has_sticky_buffer_header && header::shows_buffer_header_background(cx) {
+                            let header_scroll_position = if self.split_side.is_some() {
+                                raw_scroll_position
+                            } else {
+                                scroll_position
+                            };
                             let origin = header::sticky_buffer_header_origin(
                                 hitbox.origin,
-                                scroll_position,
+                                header_scroll_position,
                                 line_height,
                                 &blocks,
                             );
@@ -10242,6 +10275,7 @@ impl Element for EditorElement {
                                 origin,
                                 hitbox.bounds.size.width,
                                 right_margin,
+                                false,
                                 line_height,
                                 self.split_side,
                                 window,
@@ -15102,34 +15136,29 @@ mod tests {
                 scene: &Scene,
                 _size: Size<DevicePixels>,
             ) -> anyhow::Result<BgraImage> {
-                let mut sprites = Vec::new();
-                for sprite in &scene.monochrome_sprites {
-                    sprites.push(CapturedSprite {
+                let sprites = scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| CapturedSprite {
                         bounds: sprite.bounds,
                         color: Some(sprite.color),
                         tile: sprite.tile,
                         mask: sprite.content_mask.bounds,
                         is_emoji: false,
-                    });
-                }
-                for sprite in &scene.subpixel_sprites {
-                    sprites.push(CapturedSprite {
-                        bounds: sprite.bounds,
-                        color: Some(sprite.color),
-                        tile: sprite.tile,
-                        mask: sprite.content_mask.bounds,
-                        is_emoji: false,
-                    });
-                }
-                for sprite in &scene.polychrome_sprites {
-                    sprites.push(CapturedSprite {
-                        bounds: sprite.bounds,
-                        color: None,
-                        tile: sprite.tile,
-                        mask: sprite.content_mask.bounds,
-                        is_emoji: true,
-                    });
-                }
+                    })
+                    .chain(
+                        scene
+                            .polychrome_sprites
+                            .iter()
+                            .map(|sprite| CapturedSprite {
+                                bounds: sprite.bounds,
+                                color: None,
+                                tile: sprite.tile,
+                                mask: sprite.content_mask.bounds,
+                                is_emoji: true,
+                            }),
+                    )
+                    .collect();
                 *self.captured.lock() = CapturedScene {
                     quads: scene.quads.clone(),
                     sprites,
@@ -15169,13 +15198,17 @@ mod tests {
             }
             fn typographic_bounds(
                 &self,
-                f: gpui::FontId,
-                g: GlyphId,
+                font_id: gpui::FontId,
+                glyph_id: GlyphId,
             ) -> anyhow::Result<Bounds<f32>> {
-                NoopTextSystem.typographic_bounds(f, g)
+                NoopTextSystem.typographic_bounds(font_id, glyph_id)
             }
-            fn advance(&self, f: gpui::FontId, g: GlyphId) -> anyhow::Result<Size<f32>> {
-                NoopTextSystem.advance(f, g)
+            fn advance(
+                &self,
+                font_id: gpui::FontId,
+                glyph_id: GlyphId,
+            ) -> anyhow::Result<Size<f32>> {
+                NoopTextSystem.advance(font_id, glyph_id)
             }
             fn glyph_for_char(&self, _: gpui::FontId, ch: char) -> Option<GlyphId> {
                 Some(GlyphId(ch as u32))
@@ -15186,7 +15219,7 @@ mod tests {
             ) -> anyhow::Result<Bounds<DevicePixels>> {
                 let scale = params.scale_factor.round() as i32;
                 let (origin_x, origin_y, width, height) = match params.glyph_id.0 {
-                    // Combining diaeresis sits above/over the preceding base glyph (negative left bearing).
+                    // Combining diaeresis sits over the preceding base glyph (negative left bearing).
                     0x0308 => (-7 * scale, -10 * scale, 6 * scale, 4 * scale),
                     // Underscore sits below the baseline.
                     0x005f => (0, 2 * scale, 8 * scale, 2 * scale),
@@ -15254,6 +15287,9 @@ mod tests {
 
         let cursor_color = gpui::hsla(0.55, 0.8, 0.5, 1.0);
         let text_color = gpui::hsla(0.0, 0.0, 0.1, 1.0);
+        // Non-zero content origin ensures `CursorLayout::paint` applies `+ origin` to both the
+        // target bounds intersection check and painted block-text glyphs.
+        let content_origin = point(px(36.0), px(14.0));
         let rectangle =
             |x, y, width, height| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
 
@@ -15266,10 +15302,20 @@ mod tests {
             parent_clip: Option<Bounds<Pixels>>,
             shape: CursorShape,
         }
-        struct PaintView(PaintCase, Hsla, Hsla);
+        struct PaintView {
+            case: PaintCase,
+            cursor_color: Hsla,
+            text_color: Hsla,
+            content_origin: gpui::Point<Pixels>,
+        }
         impl Render for PaintView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let (case, cursor_color, text_color) = (self.0.clone(), self.1, self.2);
+                let (case, cursor_color, text_color, content_origin) = (
+                    self.case.clone(),
+                    self.cursor_color,
+                    self.text_color,
+                    self.content_origin,
+                );
                 gpui::canvas(
                     |_, _, _| {},
                     move |_, _, window, cx| {
@@ -15289,7 +15335,7 @@ mod tests {
                         );
                         let is_block = case.shape == CursorShape::Block;
                         let mut cursor = CursorLayout {
-                            origin: case.target_origin,
+                            origin: case.target_origin - content_origin,
                             block_width: shaped.width.max(px(8.0)),
                             line_height: px(case.line_height),
                             color: cursor_color,
@@ -15300,7 +15346,7 @@ mod tests {
                             animated_cursor: case.animated_bounds.map(AnimatedCursor::Rectangle),
                         };
                         let mut paint =
-                            |window: &mut Window| cursor.paint(point(px(0.), px(0.)), window, cx);
+                            |window: &mut Window| cursor.paint(content_origin, window, cx);
                         if let Some(bounds) = case.parent_clip {
                             window.with_content_mask(Some(ContentMask { bounds }), paint);
                         } else {
@@ -15312,19 +15358,39 @@ mod tests {
             }
         }
 
-        let mut draw_case = |scale: f32, case: PaintCase| -> CapturedScene {
-            let window = cx
-                .open_window(size(px(1600.), px(120.)), |_, cx| {
-                    cx.new(|_| PaintView(case, cursor_color, text_color))
+        let window = cx
+            .open_window(size(px(1600.), px(160.)), |_, cx| {
+                cx.new(|_| PaintView {
+                    case: PaintCase {
+                        text: "x",
+                        line_height: 24.0,
+                        target_origin: content_origin,
+                        animated_bounds: None,
+                        parent_clip: None,
+                        shape: CursorShape::Block,
+                    },
+                    cursor_color,
+                    text_color,
+                    content_origin,
                 })
-                .expect("open headless window");
-            cx.simulate_window_scale_factor_change(window.into(), scale);
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
-                .expect("draw scene");
-            cx.capture_screenshot(window.into())
-                .expect("capture rendered scene");
-            std::mem::take(&mut *captured.lock())
-        };
+            })
+            .expect("open headless window");
+
+        let draw_case =
+            |cx: &mut HeadlessAppContext, scale: f32, case: PaintCase| -> CapturedScene {
+                cx.simulate_window_scale_factor_change(window.into(), scale);
+                window
+                    .update(cx, |view, window, _| {
+                        view.case = case;
+                        window.refresh();
+                    })
+                    .expect("update paint case");
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .expect("draw scene");
+                cx.capture_screenshot(window.into())
+                    .expect("capture rendered scene");
+                std::mem::take(&mut *captured.lock())
+            };
 
         let cursor_fill_bounds = |scene: &CapturedScene| {
             let quad = scene
@@ -15337,31 +15403,32 @@ mod tests {
 
         // 1. Exact fill/mask device-pixel agreement across scales, fractional 1.75x, and clips.
         for (scale, animated_bounds, parent_clip, expect_glyphs) in [
-            (1.0, rectangle(14.336, 0.0, 8.0, 24.0), None, true),
-            (1.25, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
-            (1.5, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
-            (1.75, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
-            (2.0, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
+            (1.0, rectangle(50.336, 14.0, 8.0, 24.0), None, true),
+            (1.25, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
+            (1.5, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
+            (1.75, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
+            (2.0, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
             (
                 1.75,
-                rectangle(17.664465, 0.0, 8.0, 24.0),
-                Some(rectangle(20.0, 0.0, 50.0, 24.0)),
+                rectangle(53.664465, 14.0, 8.0, 24.0),
+                Some(rectangle(56.0, 14.0, 50.0, 24.0)),
                 true,
             ),
             (
                 1.75,
-                rectangle(17.664465, 0.0, 8.0, 24.0),
-                Some(rectangle(80.0, 0.0, 50.0, 24.0)),
+                rectangle(53.664465, 14.0, 8.0, 24.0),
+                Some(rectangle(120.0, 14.0, 50.0, 24.0)),
                 false,
             ),
-            (1.0, rectangle(0.0, 0.0, 8.0, 24.0), None, false),
+            (1.0, rectangle(10.0, 14.0, 8.0, 24.0), None, false),
         ] {
             let scene = draw_case(
+                &mut cx,
                 scale,
                 PaintCase {
                     text: "x",
                     line_height: 24.0,
-                    target_origin: point(px(16.0), px(0.0)),
+                    target_origin: point(px(52.0), px(14.0)),
                     animated_bounds: Some(animated_bounds),
                     parent_clip,
                     shape: CursorShape::Block,
@@ -15386,29 +15453,30 @@ mod tests {
                 (
                     "_",
                     45.0_f32,
-                    point(px(20.0), px(10.0)),
+                    point(px(56.0), px(24.0)),
                     point(px(0.0), px(24.0)),
                 ),
                 (
                     "x\u{0308}",
                     24.0,
-                    point(px(20.0), px(10.0)),
+                    point(px(56.0), px(24.0)),
                     point(px(-5.0), px(0.0)),
                 ),
                 (
                     "Q\u{0308}",
                     24.0,
-                    point(px(20.0), px(47.395)),
+                    point(px(56.0), px(47.395)),
                     point(px(-5.0), px(0.0)),
                 ),
                 (
                     "😀",
                     24.0,
-                    point(px(20.0), px(10.0)),
+                    point(px(56.0), px(24.0)),
                     point(px(-4.0), px(0.0)),
                 ),
             ] {
                 let settled = draw_case(
+                    &mut cx,
                     scale,
                     PaintCase {
                         text,
@@ -15420,6 +15488,7 @@ mod tests {
                     },
                 );
                 let animated = draw_case(
+                    &mut cx,
                     scale,
                     PaintCase {
                         text,
@@ -15459,28 +15528,41 @@ mod tests {
             }
         }
 
-        // 3. Bar cursor width stays constant across subpixel positions at 1.25x and 1.75x.
-        for scale in [1.25_f32, 1.75] {
-            let widths = [101.6_f32, 1125.2001, 1406.5001 / scale, 1363.2].map(|x| {
-                cursor_fill_bounds(&draw_case(
+        // 3. Snapped bar cursor width stays constant across fractional x positions at 1.25x and
+        // 1.75x (without `window.pixel_snap_bounds(animated_bounds)`, GPUI edge-snapping varies
+        // the painted width by ±1 dp at both scales).
+        for (scale, expected_device_width, xs) in [
+            (1.25_f32, ScaledPixels(2.0), [10.0_f32, 1.2, 6.8, 10.8]),
+            (
+                1.75_f32,
+                ScaledPixels(3.0),
+                [10.0_f32, 16.285715, 32.857143, 38.57143],
+            ),
+        ] {
+            cx.simulate_window_scale_factor_change(window.into(), scale);
+            let snapped_bar_width = cx
+                .update_window(window.into(), |_, window, _| window.pixel_snap(px(2.0)))
+                .expect("snap bar width");
+            for x in xs {
+                let width = cursor_fill_bounds(&draw_case(
+                    &mut cx,
                     scale,
                     PaintCase {
                         text: "a",
                         line_height: 24.0,
-                        target_origin: point(px(10.0), px(0.0)),
-                        animated_bounds: Some(rectangle(x, 0.0, 2.0, 24.0)),
+                        target_origin: point(px(46.0), px(14.0)),
+                        animated_bounds: Some(Bounds::new(
+                            point(px(x), px(14.0)),
+                            size(snapped_bar_width, px(24.0)),
+                        )),
                         parent_clip: None,
                         shape: CursorShape::Bar,
                     },
                 ))
                 .size
-                .width
-            });
-            assert!(widths[0] >= ScaledPixels(2.0), "scale={scale}");
-            assert!(
-                widths.iter().all(|width| *width == widths[0]),
-                "scale={scale}: {widths:?}"
-            );
+                .width;
+                assert_eq!(width, expected_device_width, "scale={scale} x={x}");
+            }
         }
     }
 }

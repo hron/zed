@@ -134,10 +134,6 @@ impl DeviceRect {
         }
     }
 
-    fn from_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
-        Self::from_geometry(CursorGeometry::from_bounds(bounds), scale_factor)
-    }
-
     fn from_edges(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
         Self {
             left: snap_device_pixel(bounds.left().into(), scale_factor),
@@ -187,7 +183,7 @@ impl Occluders {
         let rects: SmallVec<[DeviceRect; 8]> = occluders
             .iter()
             .filter_map(|bounds| {
-                let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_device);
+                let rect = DeviceRect::from_edges(*bounds, scale_factor).intersect(visible_device);
                 (!rect.is_empty()).then_some(rect)
             })
             .collect();
@@ -219,12 +215,13 @@ impl Occluders {
         }
     }
 
-    fn is_more_than_half_covered(&self, rect: DeviceRect) -> bool {
-        self.covered_area(rect) * 2.0 > rect.area()
-    }
-
-    fn is_fully_covered(&self, rect: DeviceRect) -> bool {
-        self.covered_area(rect) >= rect.area()
+    fn exposed_area(&self, rect: DeviceRect, visible_device: DeviceRect) -> (DeviceRect, f32) {
+        let visible = rect.intersect(visible_device);
+        if visible.is_empty() {
+            return (visible, 0.0);
+        }
+        let exposed = (visible.area() - self.covered_area(visible)).max(0.0);
+        (visible, exposed)
     }
 
     fn exit_edge(
@@ -596,6 +593,7 @@ impl AxisSpring {
         self.current = value;
         self.target = value;
         self.spring.reset();
+        self.animation_length = 0.0;
     }
 
     fn translate(&mut self, delta: f32) {
@@ -607,6 +605,22 @@ impl AxisSpring {
         self.current = value;
         self.spring.position = self.target - value;
         self.spring.velocity = 0.0;
+        if self.animation_length <= 0.0 && self.spring.position.abs() >= SPRING_RESET_EPSILON {
+            self.animation_length = ANIMATION_LENGTH_SECONDS;
+        }
+    }
+
+    fn sync_target(&mut self, target: f32) {
+        if self.target == target {
+            return;
+        }
+        if self.spring.position == 0.0 && self.spring.velocity == 0.0 {
+            self.current = target;
+            self.target = target;
+        } else {
+            self.target = target;
+            self.spring.position = target - self.current;
+        }
     }
 
     fn retarget(&mut self, target: f32, animation_length: f32, reset_velocity: bool) {
@@ -702,16 +716,24 @@ impl RectangleAnimation {
         if x_changed {
             self.center_x
                 .retarget(target_center.x, move_duration, reset_position_velocity);
+        } else {
+            self.center_x.sync_target(target_center.x);
         }
         if y_changed {
             self.center_y
                 .retarget(target_center.y, move_duration, reset_position_velocity);
+        } else {
+            self.center_y.sync_target(target_center.y);
         }
         if width_changed {
             self.width.retarget(geometry.width, move_duration, true);
+        } else {
+            self.width.sync_target(geometry.width);
         }
         if height_changed {
             self.height.retarget(geometry.height, move_duration, true);
+        } else {
+            self.height.sync_target(geometry.height);
         }
     }
 
@@ -735,108 +757,280 @@ impl RectangleAnimation {
         let visible_device = DeviceRect::from_edges(viewport.visible_bounds, scale_factor);
         constrain_axis_to_viewport(
             &mut self.center_x,
-            self.width.current,
-            self.width.target,
+            &mut self.width,
             visible_device.left,
             visible_device.right,
             scale_factor,
         );
         constrain_axis_to_viewport(
             &mut self.center_y,
-            self.height.current,
-            self.height.target,
+            &mut self.height,
             visible_device.top,
             visible_device.bottom,
             scale_factor,
         );
-        self.constrain_to_occluders(occluders, scale_factor);
+        self.constrain_to_occluders(visible_device, occluders, scale_factor);
     }
 
-    fn constrain_to_occluders(&mut self, occluders: &Occluders, scale_factor: f32) {
-        if occluders.is_empty() {
+    fn constrain_to_occluders(
+        &mut self,
+        visible_device: DeviceRect,
+        occluders: &Occluders,
+        scale_factor: f32,
+    ) {
+        let size_animating = (self.width.target - self.width.current).abs() > f32::EPSILON
+            || (self.height.target - self.height.current).abs() > f32::EPSILON;
+        if (occluders.is_empty() && !size_animating) || visible_device.is_empty() {
             return;
         }
 
-        let visible_device = occluders.visible_device;
-        let mut target_visible: Option<DeviceRect> = None;
+        let target_device = DeviceRect::from_geometry(self.target_geometry(), scale_factor);
+        let (target_visible, target_exposed) =
+            occluders.exposed_area(target_device, visible_device);
+        if target_visible.is_empty() || target_exposed <= 0.0 {
+            return;
+        }
+        let require_half_of_full =
+            target_visible == target_device && target_exposed * 2.0 >= target_device.area();
+        let require_half_of_visible =
+            !require_half_of_full && target_exposed * 2.0 >= target_visible.area();
 
-        for _ in 0..=occluders.rects.len() {
-            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-            let current_visible = current_device.intersect(visible_device);
-            if current_visible.is_empty() || !occluders.is_more_than_half_covered(current_visible) {
+        let is_satisfied = |geometry: CursorGeometry| -> bool {
+            let device = DeviceRect::from_geometry(geometry, scale_factor);
+            let (visible, exposed) = occluders.exposed_area(device, visible_device);
+            if visible.is_empty() {
+                return false;
+            }
+            if require_half_of_full {
+                exposed * 2.0 >= device.area()
+            } else if require_half_of_visible {
+                exposed * 2.0 >= visible.area()
+            } else {
+                exposed > 0.0
+            }
+        };
+
+        let max_iterations = occluders.rects.len() + 2;
+        for _ in 0..=max_iterations {
+            let current_geometry = self.current_geometry();
+            if is_satisfied(current_geometry) {
                 return;
             }
-            let target = match target_visible {
-                Some(target) => target,
-                None => {
-                    let target = DeviceRect::from_geometry(self.target_geometry(), scale_factor)
-                        .intersect(visible_device);
-                    if target.is_empty() || occluders.is_fully_covered(target) {
-                        return;
-                    }
-                    *target_visible.insert(target)
-                }
-            };
+            let current_device = DeviceRect::from_geometry(current_geometry, scale_factor);
+            let current_visible = current_device.intersect(visible_device);
+            if current_visible.is_empty() {
+                return;
+            }
 
-            let mut moved = false;
             // Prefer an axis whose destination completely clears the intersecting occluder so
             // diagonal moves don't prematurely snap an axis whose target still overlaps it.
-            for require_full_clear in [true, false] {
-                for vertical in [true, false] {
-                    let (axis, current_size, current_size_device) = if vertical {
-                        (
-                            &mut self.center_y,
-                            self.height.current,
-                            (current_device.bottom - current_device.top).max(1.0),
-                        )
-                    } else {
-                        (
-                            &mut self.center_x,
-                            self.width.current,
-                            (current_device.right - current_device.left).max(1.0),
-                        )
-                    };
-                    if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
-                        continue;
+            // Within each tier, prefer a move that satisfies visibility immediately (avoiding
+            // stepping into a second occluder), then lower hidden ratio, then shorter travel.
+            let mut best_center_move: Option<(bool, f32)> = None;
+            if !occluders.is_empty() {
+                for require_full_clear in [true, false] {
+                    let mut best_score: Option<(bool, f32, f32)> = None;
+                    for vertical in [true, false] {
+                        let (axis, current_size, current_size_device) = if vertical {
+                            (
+                                self.center_y,
+                                self.height.current,
+                                (current_device.bottom - current_device.top).max(1.0),
+                            )
+                        } else {
+                            (
+                                self.center_x,
+                                self.width.current,
+                                (current_device.right - current_device.left).max(1.0),
+                            )
+                        };
+                        if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
+                            continue;
+                        }
+                        let moving_forward = axis.target > axis.current;
+                        let Some(edge) = occluders.exit_edge(
+                            current_visible,
+                            target_visible,
+                            vertical,
+                            moving_forward,
+                            require_full_clear,
+                        ) else {
+                            continue;
+                        };
+                        let new_center = if moving_forward {
+                            (edge / scale_factor + current_size / 2.0)
+                                .clamp(axis.current, axis.target)
+                        } else {
+                            ((edge - current_size_device) / scale_factor + current_size / 2.0)
+                                .clamp(axis.target, axis.current)
+                        };
+                        let displacement = (new_center - axis.current).abs();
+                        if displacement <= f32::EPSILON {
+                            continue;
+                        }
+
+                        let mut candidate = *self;
+                        if vertical {
+                            candidate.center_y.current = new_center;
+                        } else {
+                            candidate.center_x.current = new_center;
+                        }
+                        let candidate_geometry = candidate.current_geometry();
+                        let satisfied = is_satisfied(candidate_geometry);
+                        let candidate_device =
+                            DeviceRect::from_geometry(candidate_geometry, scale_factor);
+                        let (candidate_visible, candidate_exposed) =
+                            occluders.exposed_area(candidate_device, visible_device);
+                        let denominator = if require_half_of_full {
+                            candidate_device.area()
+                        } else {
+                            candidate_visible.area()
+                        };
+                        let hidden_ratio = if denominator > 0.0 {
+                            1.0 - (candidate_exposed / denominator).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+
+                        let is_better = match best_score {
+                            None => true,
+                            Some((best_satisfied, best_hidden_ratio, best_displacement)) => {
+                                if satisfied != best_satisfied {
+                                    satisfied
+                                } else if !satisfied
+                                    && (hidden_ratio - best_hidden_ratio).abs() > 1e-4
+                                {
+                                    hidden_ratio < best_hidden_ratio
+                                } else {
+                                    displacement < best_displacement
+                                }
+                            }
+                        };
+                        if is_better {
+                            best_score = Some((satisfied, hidden_ratio, displacement));
+                            best_center_move = Some((vertical, new_center));
+                        }
                     }
-                    let moving_forward = axis.target > axis.current;
-                    let Some(edge) = occluders.exit_edge(
-                        current_visible,
-                        target,
-                        vertical,
-                        moving_forward,
-                        require_full_clear,
-                    ) else {
-                        continue;
-                    };
-                    let new_center = if moving_forward {
-                        (edge / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
-                    } else {
-                        ((edge - current_size_device) / scale_factor + current_size / 2.0)
-                            .clamp(axis.target, axis.current)
-                    };
-                    if (new_center - axis.current).abs() > f32::EPSILON {
-                        axis.set_current(new_center);
-                        moved = true;
+                    if best_center_move.is_some() {
                         break;
                     }
                 }
-                if moved {
-                    break;
-                }
             }
 
-            if !moved {
+            if let Some((vertical, new_center)) = best_center_move {
+                if vertical {
+                    self.center_y.set_current(new_center);
+                } else {
+                    self.center_x.set_current(new_center);
+                }
+                continue;
+            }
+
+            let width_animating = (self.width.target - self.width.current).abs() > f32::EPSILON;
+            let height_animating = (self.height.target - self.height.current).abs() > f32::EPSILON;
+            if !width_animating && !height_animating {
                 break;
+            }
+
+            let geometry_with_size = |width: f32, height: f32| CursorGeometry {
+                origin: AnimationPoint {
+                    x: self.center_x.current - width / 2.0,
+                    y: self.center_y.current - height / 2.0,
+                },
+                width,
+                height,
+            };
+
+            let width_candidate = (width_animating
+                && is_satisfied(geometry_with_size(self.width.target, self.height.current)))
+            .then(|| {
+                minimal_monotonic_value(self.width.current, self.width.target, |width| {
+                    is_satisfied(geometry_with_size(width, self.height.current))
+                })
+            });
+            let height_candidate = (height_animating
+                && is_satisfied(geometry_with_size(self.width.current, self.height.target)))
+            .then(|| {
+                minimal_monotonic_value(self.height.current, self.height.target, |height| {
+                    is_satisfied(geometry_with_size(self.width.current, height))
+                })
+            });
+
+            match (width_candidate, height_candidate) {
+                (Some(new_width), Some(new_height)) => {
+                    if (new_width - self.width.current).abs()
+                        <= (new_height - self.height.current).abs()
+                    {
+                        self.width.set_current(new_width);
+                    } else {
+                        self.height.set_current(new_height);
+                    }
+                    return;
+                }
+                (Some(new_width), None) => {
+                    self.width.set_current(new_width);
+                    return;
+                }
+                (None, Some(new_height)) => {
+                    self.height.set_current(new_height);
+                    return;
+                }
+                (None, None) => {
+                    if width_animating
+                        && height_animating
+                        && is_satisfied(geometry_with_size(self.width.target, self.height.target))
+                    {
+                        let fraction = minimal_monotonic_value(0.0, 1.0, |fraction| {
+                            let width = self.width.current
+                                + (self.width.target - self.width.current) * fraction;
+                            let height = self.height.current
+                                + (self.height.target - self.height.current) * fraction;
+                            is_satisfied(geometry_with_size(width, height))
+                        });
+                        let new_width = if fraction == 1.0 {
+                            self.width.target
+                        } else {
+                            self.width.current + (self.width.target - self.width.current) * fraction
+                        };
+                        let new_height = if fraction == 1.0 {
+                            self.height.target
+                        } else {
+                            self.height.current
+                                + (self.height.target - self.height.current) * fraction
+                        };
+                        self.width.set_current(new_width);
+                        self.height.set_current(new_height);
+                    }
+                    break;
+                }
             }
         }
     }
 }
 
+/// Finds the value closest to `current` in `[current, target]` (or `[target, current]`)
+/// for which `satisfies` returns `true`, assuming `satisfies(target)` is `true`.
+fn minimal_monotonic_value(current: f32, target: f32, satisfies: impl Fn(f32) -> bool) -> f32 {
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    for _ in 0..16 {
+        let mid = (low + high) * 0.5;
+        if satisfies(current + (target - current) * mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    if high == 1.0 {
+        target
+    } else {
+        current + (target - current) * high
+    }
+}
+
 fn constrain_axis_to_viewport(
     axis: &mut AxisSpring,
-    current_size: f32,
-    target_size: f32,
+    size_axis: &mut AxisSpring,
     visible_min: f32,
     visible_max: f32,
     scale_factor: f32,
@@ -845,33 +1039,35 @@ fn constrain_axis_to_viewport(
         return;
     }
 
+    let target_size = size_axis.target;
     let target_origin = snap_device_pixel(axis.target - target_size / 2.0, scale_factor);
-    let target_size_dev = snap_device_pixel(target_size, scale_factor).max(1.0);
-    let target_end = target_origin + target_size_dev;
+    let target_size_device = snap_device_pixel(target_size, scale_factor).max(1.0);
+    let target_end = target_origin + target_size_device;
     if target_end <= visible_min || target_origin >= visible_max {
         return;
     }
 
+    let current_size = size_axis.current;
     let current_origin = snap_device_pixel(axis.current - current_size / 2.0, scale_factor);
-    let current_size_dev = snap_device_pixel(current_size, scale_factor).max(1.0);
+    let current_size_device = snap_device_pixel(current_size, scale_factor).max(1.0);
 
     let mut min_origin = if target_origin >= visible_min {
         visible_min
     } else {
         target_origin
-            .min(target_end - current_size_dev)
-            .max(visible_min + 1.0 - current_size_dev)
+            .min(target_end - current_size_device)
+            .max(visible_min + 1.0 - current_size_device)
     };
     let mut max_origin = if target_end <= visible_max {
-        visible_max - current_size_dev
+        visible_max - current_size_device
     } else {
-        (target_end - current_size_dev)
+        (target_end - current_size_device)
             .max(target_origin)
             .min(visible_max - 1.0)
     };
 
     if min_origin > max_origin {
-        min_origin = visible_min + 1.0 - current_size_dev;
+        min_origin = visible_min + 1.0 - current_size_device;
         max_origin = visible_max - 1.0;
     }
 
@@ -880,18 +1076,39 @@ fn constrain_axis_to_viewport(
         return;
     }
 
+    let is_visible = |center: f32, size: f32| {
+        let origin = snap_device_pixel(center - size / 2.0, scale_factor);
+        let size_device = snap_device_pixel(size, scale_factor).max(1.0);
+        origin + size_device > visible_min && origin < visible_max
+    };
+
     let desired_center = clamped_origin / scale_factor + current_size / 2.0;
     let monotonic_center =
         desired_center.clamp(axis.current.min(axis.target), axis.current.max(axis.target));
-    let monotonic_origin = snap_device_pixel(monotonic_center - current_size / 2.0, scale_factor);
-    let new_center =
-        if monotonic_origin + current_size_dev > visible_min && monotonic_origin < visible_max {
-            monotonic_center
-        } else {
-            desired_center
-        };
-    if (new_center - axis.current).abs() > f32::EPSILON {
-        axis.set_current(new_center);
+    if is_visible(monotonic_center, current_size) {
+        if (monotonic_center - axis.current).abs() > f32::EPSILON {
+            axis.set_current(monotonic_center);
+        }
+        return;
+    }
+
+    // Advance the animating size toward target instead of pushing center past target, which
+    // would otherwise bounce backwards on later frames while size rounds across device pixels.
+    if size_axis.target != size_axis.current && is_visible(monotonic_center, size_axis.target) {
+        let new_size = minimal_monotonic_value(size_axis.current, size_axis.target, |size| {
+            is_visible(monotonic_center, size)
+        });
+        if (monotonic_center - axis.current).abs() > f32::EPSILON {
+            axis.set_current(monotonic_center);
+        }
+        if (new_size - size_axis.current).abs() > f32::EPSILON {
+            size_axis.set_current(new_size);
+        }
+        return;
+    }
+
+    if (desired_center - axis.current).abs() > f32::EPSILON {
+        axis.set_current(desired_center);
     }
 }
 
@@ -1091,20 +1308,6 @@ impl CursorAnimationStates {
     #[cfg(test)]
     pub(crate) fn has_active_animation(&self) -> bool {
         self.states.values().any(|state| state.active)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn advance_test_clock(&mut self, elapsed: Duration) {
-        for state in self.states.values_mut() {
-            if let Some(last_frame_at) = &mut state.last_frame_at {
-                *last_frame_at -= elapsed;
-            }
-        }
-        if let Some(newest_state) = &mut self.newest_state
-            && let Some(last_frame_at) = &mut newest_state.last_frame_at
-        {
-            *last_frame_at -= elapsed;
-        }
     }
 }
 
@@ -2162,17 +2365,17 @@ mod tests {
                 .occluders
                 .iter()
                 .map(|occluder| {
-                    DeviceRect::from_bounds(*occluder, scale_factor).intersect(visible_device)
+                    DeviceRect::from_edges(*occluder, scale_factor).intersect(visible_device)
                 })
                 .filter(|rect| !rect.is_empty())
                 .collect();
-            let count_exposed = |rect: DeviceRect| -> (usize, usize) {
+            let count_exposed = |rect: DeviceRect| -> (usize, usize, usize) {
+                let full_total = rect.area().round() as usize;
                 let clipped = rect.intersect(visible_device);
                 if clipped.is_empty() {
-                    return (0, 0);
+                    return (0, 0, full_total);
                 }
-                let total = ((clipped.right - clipped.left) * (clipped.bottom - clipped.top))
-                    .round() as usize;
+                let clipped_total = clipped.area().round() as usize;
                 let mut exposed = 0;
                 for pixel_y in clipped.top as i32..clipped.bottom as i32 {
                     let sample_y = pixel_y as f32 + 0.5;
@@ -2188,21 +2391,31 @@ mod tests {
                         }
                     }
                 }
-                (exposed, total)
+                (exposed, clipped_total, full_total)
             };
 
-            let device_bounds = DeviceRect::from_bounds(bounds, scale_factor);
-            let (exposed, total) = count_exposed(device_bounds);
+            let device_bounds =
+                DeviceRect::from_geometry(CursorGeometry::from_bounds(bounds), scale_factor);
+            let (exposed, clipped_total, full_total) = count_exposed(device_bounds);
             assert!(
-                total > 0,
+                clipped_total > 0,
                 "{context}: cursor {device_bounds:?} outside visible bounds {visible_device:?}"
             );
-            let (target_exposed, target_total) =
-                count_exposed(DeviceRect::from_bounds(self.target, scale_factor));
-            if target_total > 0 && target_exposed * 2 >= target_total {
+            let (target_exposed, target_clipped_total, target_full_total) = count_exposed(
+                DeviceRect::from_geometry(CursorGeometry::from_bounds(self.target), scale_factor),
+            );
+            if target_clipped_total == target_full_total
+                && target_full_total > 0
+                && target_exposed * 2 >= target_full_total
+            {
                 assert!(
-                    exposed * 2 >= total,
-                    "{context}: cursor {device_bounds:?} mostly hidden ({exposed}/{total} px exposed) behind {occluder_rects:?}"
+                    exposed * 2 >= full_total,
+                    "{context}: cursor {device_bounds:?} mostly hidden ({exposed}/{full_total} px exposed) behind {occluder_rects:?}"
+                );
+            } else if target_clipped_total > 0 && target_exposed * 2 >= target_clipped_total {
+                assert!(
+                    exposed * 2 >= clipped_total,
+                    "{context}: cursor {device_bounds:?} mostly hidden ({exposed}/{clipped_total} visible px exposed) behind {occluder_rects:?}"
                 );
             } else {
                 assert!(
@@ -2210,6 +2423,20 @@ mod tests {
                     "{context}: visible cursor {device_bounds:?} covered by {occluder_rects:?}"
                 );
             }
+        }
+
+        fn assert_animates_uncovered(&mut self, step_millis: u64, context: &str) {
+            let mut saw_tick = false;
+            for step in 1..=40 {
+                if let Some(frame) = self.tick(step_millis) {
+                    saw_tick = true;
+                    self.assert_not_covered(frame, &format!("{context} step {step}"));
+                } else {
+                    break;
+                }
+            }
+            assert!(saw_tick, "{context}: expected post-move animation ticks");
+            assert!(!self.state.active, "{context}: animation did not settle");
         }
     }
 
@@ -2244,6 +2471,31 @@ mod tests {
         assert!(saw_tick && previous_x > first_frame.origin.x);
         assert!(!harness.state.active);
 
+        // Repeated sub-epsilon shifts on an unchanged axis stay synced with target geometry.
+        let mut sync_harness = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds_with_width(10.0, 0.0, 8.0),
+        );
+        for step in 1..=5_u32 {
+            let x = 10.0 + step as f32 * 0.006;
+            sync_harness.move_to(
+                logical_position(step, 0),
+                bounds_with_width(x, step as f32 * 20.0, 8.0),
+                16,
+            );
+            let AnimationMode::Rectangle(rect) = &sync_harness.state.mode else {
+                panic!("expected rectangle mode");
+            };
+            assert!(
+                (rect.target_geometry().origin.x - x).abs() < 1e-5,
+                "step {step}: sub-epsilon x drifted: got {}, expected {x}",
+                rect.target_geometry().origin.x
+            );
+        }
+
         // Width change (8 -> 16) on horizontal jump never inverts.
         let mut harness = NoTrailHarness::new(
             (800.0, 600.0),
@@ -2271,7 +2523,7 @@ mod tests {
         }
         assert!(saw_tick);
 
-        // Size retargeting (both reversing direction and continuing toward a closer target)
+        // Size retargeting (width on short horizontal moves and height on vertical/resize moves)
         // approaches the new size monotonically without overshooting or undershooting.
         for (start, mid, final_size, retarget_ms, test_height) in [
             (8.0_f32, 16.0, 8.0, 16_u64, false),
@@ -2458,6 +2710,25 @@ mod tests {
 
     #[test]
     fn no_trail_viewport_constraints_preserve_visibility_and_partial_targets() {
+        // Off-screen block cursor jumping into viewport is clamped fully inside, not to a 1px sliver.
+        let mut offscreen_block = NoTrailHarness::new(
+            (800.0, 600.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            bounds_with_width(-100.0, 0.0, 8.0),
+        );
+        let frame = offscreen_block
+            .move_to(
+                logical_position(0, 20),
+                bounds_with_width(160.0, 0.0, 8.0),
+                0,
+            )
+            .expect("should animate");
+        assert_eq!(frame.origin.x, px(0.0));
+        offscreen_block.assert_not_covered(frame, "offscreen block frame 0");
+        offscreen_block.assert_animates_uncovered(16, "offscreen block");
+
         // Scroll-only translation during active animation stays visible and settles when clamped.
         let mut harness = NoTrailHarness::new(
             (800.0, 600.0),
@@ -2510,7 +2781,8 @@ mod tests {
             .expect("should remain active");
         harness.assert_not_covered(frame, "post-advance velocity throw");
 
-        // Partially visible target: equal-width cursor is not shifted; narrower-to-wider overlaps.
+        // Partially visible target: equal-width cursor is not shifted; growing cursor advances
+        // size monotonically without snapping or oscillating center backwards.
         let mut equal_width = NoTrailHarness::new(
             (800.0, 600.0),
             20.0,
@@ -2530,21 +2802,87 @@ mod tests {
                 .x,
             px(-4.0)
         );
-        let mut widening = NoTrailHarness::new(
-            (800.0, 600.0),
-            20.0,
-            1.0,
-            logical_position(0, 0),
-            bounds_with_width(-12.0, 0.0, 8.0),
-        );
-        let frame = widening
-            .move_to(
-                logical_position(1, 0),
-                bounds_with_width(-12.0, 20.0, 16.0),
-                0,
-            )
-            .expect("should animate");
-        widening.assert_not_covered(frame, "narrower-to-wider partially visible");
+
+        // Non-retargeted center_x with growing width at left viewport edge, and fractional-scale
+        // growing cursors moving toward partially visible targets: neither center nor visible
+        // right edge bounces backwards across frames.
+        for (scale, start, target, label) in [
+            (
+                1.0_f32,
+                rectangle(-12.0, 0.0, 8.0, 20.0),
+                rectangle(-12.0, 20.0, 16.0, 20.0),
+                "narrower-to-wider partially visible",
+            ),
+            (
+                1.0,
+                rectangle(-8.0, 0.0, 8.0, 23.0),
+                rectangle(-16.0, 200.0, 24.0, 23.0),
+                "unchanged center_x growing at viewport edge",
+            ),
+            (
+                1.2,
+                rectangle(-72.77, 0.0, 2.0, 23.0),
+                rectangle(-7.604, 0.0, 8.0, 23.0),
+                "fractional 1.2x growing peeking 1dp",
+            ),
+            (
+                1.2,
+                rectangle(-72.77, 0.0, 2.0, 23.0),
+                rectangle(-12.0, 200.0, 16.0, 23.0),
+                "fractional 1.2x growing multi-frame",
+            ),
+        ] {
+            let mut growing = NoTrailHarness::new(
+                (800.0, 600.0),
+                f32::from(start.size.height),
+                scale,
+                logical_position(0, 0),
+                start,
+            );
+            let start_center = start.center().x;
+            let target_center = target.center().x;
+            let first = growing.move_to(logical_position(1, 0), target, 0);
+            let mut previous_center = first.map_or(target_center, |frame| frame.center().x);
+            let mut previous_right = first.map_or(target.right(), |frame| frame.right());
+            if let Some(frame) = first {
+                growing.assert_not_covered(frame, &format!("{label} frame 0"));
+                assert!(
+                    previous_center >= start_center.min(target_center) - px(GEOMETRY_EPSILON)
+                        && previous_center
+                            <= start_center.max(target_center) + px(GEOMETRY_EPSILON),
+                    "{label} frame 0 center {previous_center:?} overshot [{start_center:?}, {target_center:?}]"
+                );
+            }
+            for step in 1..=30 {
+                if let Some(frame) = growing.tick(16) {
+                    growing.assert_not_covered(frame, &format!("{label} step {step}"));
+                    let current_center = frame.center().x;
+                    assert!(
+                        current_center >= previous_center - px(GEOMETRY_EPSILON)
+                            && current_center <= target_center + px(GEOMETRY_EPSILON),
+                        "{label} step {step} center bounced: prev={previous_center:?}, cur={current_center:?}, target={target_center:?}"
+                    );
+                    assert!(
+                        frame.right() >= previous_right - px(GEOMETRY_EPSILON),
+                        "{label} step {step} visible right edge jumped backwards: prev={previous_right:?}, cur={:?}",
+                        frame.right()
+                    );
+                    previous_center = current_center;
+                    previous_right = frame.right();
+                } else {
+                    break;
+                }
+            }
+            assert!(!growing.state.active, "{label}: did not settle");
+        }
+
+        // Direct check that AxisSpring::set_current assigns a positive animation_length on a
+        // non-retargeted axis so it eases smoothly rather than snapping on the next update.
+        let mut spring = AxisSpring::default();
+        spring.snap(-4.0);
+        spring.set_current(-3.0);
+        assert!(spring.update(0.016));
+        assert!(spring.current > -4.0 && spring.current < -3.0);
 
         // Wider-to-narrower cursors near either viewport edge stay visible without jumping
         // backwards away from or past the destination center.
@@ -2671,14 +3009,7 @@ mod tests {
         stacked
             .move_to(logical_position(6, 0), bounds(10.0, 120.0), 0)
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = stacked.tick(16) {
-                saw_tick = true;
-                stacked.assert_not_covered(frame, &format!("stacked step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        stacked.assert_animates_uncovered(16, "stacked");
 
         let mut horizontal_stacked = NoTrailHarness::new(
             (800.0, 400.0),
@@ -2698,17 +3029,30 @@ mod tests {
                 0,
             )
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = horizontal_stacked.tick(16) {
-                saw_tick = true;
-                horizontal_stacked
-                    .assert_not_covered(frame, &format!("horizontal stacked step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        horizontal_stacked.assert_animates_uncovered(16, "horizontal stacked");
 
-        // Clipped right/bottom viewport edge combined with an occluder at 1.2x stays visible.
+        // Occluders snap edges identically to GPUI `paint_quad` (1.25x: y=10.7, h=10.7 snaps to
+        // device rows 13..27, not 13..26).
+        let mut edge_snapped = NoTrailHarness::new(
+            (400.0, 200.0),
+            20.0,
+            1.25,
+            logical_position(0, 0),
+            rectangle(50.0, 20.8, 8.0, 0.8),
+        );
+        edge_snapped.occluders = vec![rectangle(0.0, 10.7, 400.0, 10.7)];
+        let frame = edge_snapped
+            .move_to(logical_position(2, 0), rectangle(50.0, 60.0, 8.0, 0.8), 0)
+            .expect("should animate");
+        edge_snapped.assert_not_covered(frame, "1.25x edge-snapped occluder frame 0");
+        assert!(
+            frame.origin.y >= px(21.6) - px(GEOMETRY_EPSILON),
+            "cursor on device row 26 should exit past row 27 (21.6px), got {:?}",
+            frame.origin.y
+        );
+
+        // Clipped right/bottom viewport edge combined with an occluder at 1.2x stays visible
+        // through full settlement (including fractional width rounding in bottom_clipped).
         let mut right_clipped = NoTrailHarness::new(
             (400.0, 300.0),
             23.0,
@@ -2725,14 +3069,7 @@ mod tests {
                 0,
             )
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = right_clipped.tick(16) {
-                saw_tick = true;
-                right_clipped.assert_not_covered(frame, &format!("right clipped step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        right_clipped.assert_animates_uncovered(16, "right clipped");
 
         let mut bottom_clipped = NoTrailHarness::new(
             (400.0, 300.0),
@@ -2750,6 +3087,61 @@ mod tests {
             )
             .expect("should animate");
         bottom_clipped.assert_not_covered(first_frame, "bottom clipped frame 0");
+        bottom_clipped.assert_animates_uncovered(16, "bottom clipped");
+
+        // Animating cursor size (growing or shrinking) against occluders and viewport edges
+        // advances size monotonically rather than leaving the cursor 0% exposed or >50% covered.
+        for (scale, viewport_size, visible_bounds, occluders, start, target, label) in [
+            (
+                1.0_f32,
+                (400.0, 300.0),
+                rectangle(0.0, 0.0, 400.0, 300.0),
+                vec![rectangle(202.0, 0.0, 198.0, 300.0)],
+                rectangle(210.0, 50.0, 2.0, 23.0),
+                rectangle(200.0, 50.0, 16.0, 23.0),
+                "growing bar to block at occluder edge",
+            ),
+            (
+                1.0,
+                (200.0, 300.0),
+                rectangle(0.0, 0.0, 200.0, 300.0),
+                vec![rectangle(100.0, 0.0, 92.0, 300.0)],
+                rectangle(160.0, 50.0, 32.0, 23.0),
+                rectangle(192.0, 50.0, 8.0, 23.0),
+                "shrinking width at viewport edge + occluder",
+            ),
+            (
+                1.5,
+                (400.0, 342.0),
+                rectangle(0.0, 42.0, 400.0, 300.0),
+                vec![rectangle(0.0, 48.667, 392.0, 44.0)],
+                rectangle(118.0, 32.0, 2.0, 22.667),
+                rectangle(22.667, 44.0, 8.0, 2.0),
+                "1.5x shrinking height at viewport edge + occluder",
+            ),
+            (
+                1.0,
+                (400.0, 192.0),
+                rectangle(0.0, 42.0, 400.0, 150.0),
+                vec![
+                    rectangle(0.0, 75.0, 400.0, 20.0),
+                    rectangle(0.0, 100.0, 400.0, 44.0),
+                ],
+                rectangle(-34.85, 95.21, 2.0, 23.0),
+                rectangle(370.80, 95.21, 2.0, 2.0),
+                "shrinking across two occluders around clean gap",
+            ),
+        ] {
+            let mut harness =
+                NoTrailHarness::new(viewport_size, 23.0, scale, logical_position(0, 0), start);
+            harness.viewport.visible_bounds = visible_bounds;
+            harness.occluders = occluders;
+            let first = harness
+                .move_to(logical_position(1, 1), target, 0)
+                .expect("should animate");
+            harness.assert_not_covered(first, &format!("{label} frame 0"));
+            harness.assert_animates_uncovered(16, label);
+        }
 
         // Diagonal move across a partial-width occluder exits horizontally without snapping Y,
         // including when the target's bottom edge extends past the occluder's bottom edge.
@@ -2778,6 +3170,47 @@ mod tests {
             );
         }
 
+        // Diagonal move when both axes fully clear chooses the shorter exit (horizontal past a
+        // tall narrow occluder) and avoids stepping into an adjacent L-shaped occluder.
+        let mut narrow_vertical = NoTrailHarness::new(
+            (400.0, 350.0),
+            23.0,
+            1.0,
+            logical_position(1, 1),
+            rectangle(102.0, 20.0, 8.0, 23.0),
+        );
+        narrow_vertical.occluders = vec![rectangle(100.0, 0.0, 14.0, 250.0)];
+        let frame = narrow_vertical
+            .move_to(
+                logical_position(12, 20),
+                rectangle(220.0, 280.0, 8.0, 23.0),
+                0,
+            )
+            .expect("should animate");
+        narrow_vertical.assert_not_covered(frame, "tall narrow vertical occluder");
+        assert_eq!(frame.origin, point(px(114.0), px(20.0)));
+
+        let mut l_shaped = NoTrailHarness::new(
+            (400.0, 350.0),
+            23.0,
+            1.0,
+            logical_position(5, 5),
+            rectangle(120.0, 110.0, 8.0, 23.0),
+        );
+        l_shaped.occluders = vec![
+            rectangle(100.0, 100.0, 100.0, 50.0),
+            rectangle(100.0, 150.0, 100.0, 100.0),
+        ];
+        let frame = l_shaped
+            .move_to(
+                logical_position(12, 25),
+                rectangle(250.0, 270.0, 8.0, 23.0),
+                0,
+            )
+            .expect("should animate");
+        l_shaped.assert_not_covered(frame, "L-shaped occluders");
+        assert_eq!(frame.origin, point(px(200.0), px(110.0)));
+
         // Diagonal move across a 1-row inline Near block escapes horizontally instead of staying
         // >50% hidden while Y approaches the block's top edge asymptotically.
         let mut inline_near = NoTrailHarness::new(
@@ -2791,14 +3224,7 @@ mod tests {
         inline_near
             .move_to(logical_position(1, 10), rectangle(80.0, 23.0, 2.0, 23.0), 0)
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = inline_near.tick(16) {
-                saw_tick = true;
-                inline_near.assert_not_covered(frame, &format!("inline near step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        inline_near.assert_animates_uncovered(16, "inline near");
 
         // A block cursor protruding 1px past an occluder's right edge still exits vertically.
         let mut partial_cross = NoTrailHarness::new(
@@ -2842,15 +3268,7 @@ mod tests {
                 0,
             )
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = header_and_block.tick(30) {
-                saw_tick = true;
-                header_and_block
-                    .assert_not_covered(frame, &format!("header + block gap step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        header_and_block.assert_animates_uncovered(30, "header + block gap");
 
         for scale in [1.0_f32, 1.25, 1.75, 2.0] {
             let mut folded_gap = NoTrailHarness::new(
@@ -2991,7 +3409,7 @@ mod tests {
             ),
             Some(AnimatedCursor::Rectangle(_))
         ));
-        // Mid-animation toggles snap cleanly in both directions; idle toggle converts mode.
+        // Mid-animation toggles snap cleanly in both directions; idle toggles convert mode.
         assert!(
             state
                 .update(
@@ -3035,8 +3453,38 @@ mod tests {
             true,
             now + Duration::from_millis(64),
         ) else {
-            panic!("expected trail animation after idle toggle");
+            panic!("expected trail animation after idle false->true toggle");
         };
         assert_eq!(corners[0].x, px(200.0));
+
+        // Let the trail animation settle, then verify idle true->false toggle animates from the
+        // settled rectangle rather than snapping.
+        for step in 1..=30 {
+            if state
+                .update(
+                    logical_position(0, 30),
+                    bounds(300.0, 0.0),
+                    test_viewport,
+                    &no_occluders,
+                    true,
+                    now + Duration::from_millis(64 + step * 16),
+                )
+                .is_none()
+            {
+                break;
+            }
+        }
+        assert!(!state.active);
+        let Some(AnimatedCursor::Rectangle(frame)) = state.update(
+            logical_position(0, 40),
+            bounds(400.0, 0.0),
+            test_viewport,
+            &no_occluders,
+            false,
+            now + Duration::from_millis(600),
+        ) else {
+            panic!("expected rectangle animation after idle true->false toggle");
+        };
+        assert_eq!(frame.origin.x, px(300.0));
     }
 }
