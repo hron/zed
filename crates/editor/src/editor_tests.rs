@@ -4808,14 +4808,21 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     cx,
                 )
             });
-            let wide_base = format!("{}\n", "a".repeat(120));
-            let wide_current = format!("{}\n", "b".repeat(120));
-            let (base_text, current_text) = if is_page_down {
-                ("old1\nl2\nl3\nl4\nl5\nl6\n", "new1\nl2\nl3\nl4\nl5\nl6\n")
+            let wide_base = format!("{}\n{}", "a".repeat(120), "a".repeat(120));
+            let wide_current = format!("{}\n{}", "b".repeat(120), "b".repeat(120));
+            let (base_text, current_text, excerpt_end) = if is_page_down {
+                (
+                    "old1\nl2\nl3\nl4\nl5\nl6\n",
+                    "new1\nl2\nl3\nl4\nl5\nl6\n",
+                    Point::new(6, 0),
+                )
             } else {
-                (wide_base.as_str(), wide_current.as_str())
+                (
+                    wide_base.as_str(),
+                    wide_current.as_str(),
+                    Point::new(1, 120),
+                )
             };
-            let end_row = if is_page_down { 6 } else { 1 };
             for index in 0..16 {
                 let buffer = visual_cx.new(|cx| Buffer::local(current_text.to_string(), cx));
                 let diff = visual_cx.new(|cx| {
@@ -4825,7 +4832,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     splittable.update_excerpts_for_path(
                         PathKey::sorted(index),
                         buffer,
-                        [Point::new(0, 0)..Point::new(end_row, 0)],
+                        [Point::new(0, 0)..excerpt_end],
                         0,
                         diff,
                         cx,
@@ -4922,11 +4929,12 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
 
                 let place_bar_at_device_x = |visual_cx: &mut gpui::VisualTestContext,
                                              editor: &Entity<Editor>,
+                                             row: u32,
                                              desired_left_dp: f32|
                  -> f64 {
                     editor.update_in(visual_cx, |editor, window, cx| {
                         editor.set_cursor_shape(CursorShape::Bar, cx);
-                        select_display_point(editor, 2, 80, window, cx);
+                        select_display_point(editor, row, 80, window, cx);
                         editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
                         window.focus(&editor.focus_handle(cx), cx);
                     });
@@ -4934,7 +4942,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     let scroll_x = editor.update_in(visual_cx, |editor, window, cx| {
                         let position_map = editor.last_position_map.as_ref().unwrap();
                         let column_x = position_map.line_layouts
-                            [(2 - position_map.visible_row_range.start.0) as usize]
+                            [(row - position_map.visible_row_range.start.0) as usize]
                             .x_for_index(80);
                         let scroll_x = f32::from(
                             (position_map.content_origin.x + column_x
@@ -4989,7 +4997,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     ),
                 ] {
                     if column == 80 {
-                        place_bar_at_device_x(visual_cx, editor, lhs_seam_dp - 4.0);
+                        place_bar_at_device_x(visual_cx, editor, 2, lhs_seam_dp - 4.0);
                     }
                     let cursor =
                         assert_cursor_visible(visual_cx, editor, color, &format!("{label} setup"));
@@ -5018,7 +5026,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
 
                 // SplitSide::Right 1.5x right-edge snapping: 3dp bar at `header_right - 1dp`
                 // (1/3 covered <= 50%) glides smoothly across without false jump.
-                place_bar_at_device_x(visual_cx, &rhs_editor, header_right_dp - 1.0);
+                place_bar_at_device_x(visual_cx, &rhs_editor, 2, header_right_dp - 1.0);
                 let (header_top_dp, header_bottom_dp) = visual_cx.update(|window, cx| {
                     let cursor = assert_painted_cursor_visible(
                         &rhs_editor,
@@ -5071,10 +5079,10 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                 // Bidirectional fractional unsnapped scroll straddling DisplayRow(4) in the right
                 // padding strip (`x >= header_right_dp`), where only a real sticky header's
                 // full-width opaque scrim occludes `y = 0`:
-                // (a) 1.5x forward straddle (`raw < 4.0`, `snapped == 4.0`): SplitBufferHeadersElement
+                // (a) 1.5x forward straddle (`raw < 4.0`, `snapped >= 4.0`): SplitBufferHeadersElement
                 //     paints row 4 inline (no sticky scrim), so frame 0 stays at `y = 0dp`.
                 let right_strip_scroll_x =
-                    place_bar_at_device_x(visual_cx, &rhs_editor, header_right_dp + 1.0);
+                    place_bar_at_device_x(visual_cx, &rhs_editor, 2, header_right_dp + 1.0);
                 let settled_strip = assert_cursor_visible(
                     visual_cx,
                     &rhs_editor,
@@ -5092,6 +5100,17 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     );
                     select_display_point(editor, 6, 80, window, cx);
                 });
+                let (forward_raw_y, forward_snapped_y) =
+                    rhs_editor.update(visual_cx, |editor, cx| {
+                        (
+                            editor.scroll_position(cx).y,
+                            editor.last_position_map.as_ref().unwrap().scroll_position.y,
+                        )
+                    });
+                assert!(
+                    (forward_raw_y as u32) < 4 && (forward_snapped_y as u32) >= 4,
+                    "expected forward straddle (raw < 4, snapped >= 4), got raw={forward_raw_y}, snapped={forward_snapped_y}"
+                );
                 assert!(
                     visual_cx.read(|cx| {
                         rhs_editor.read(cx).cursor_animations.has_active_animation()
@@ -5109,15 +5128,14 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     forward_straddle.top()
                 );
 
-                // (b) 1.2x reverse straddle (`raw == 4.0`, `4.0 * 20.5 * 1.2 = 98.4dp -> 98dp`,
+                // (b) 1.2x reverse straddle (`raw == 4.0`, `4.0 * 24.0 * 1.2 = 115.2dp -> 115dp`,
                 //     `snapped < 4.0`): SplitBufferHeadersElement paints row 4 sticky WITH its
                 //     full-width opaque scrim, so frame 0 must exit past the scrim.
                 visual_cx.simulate_scale_factor_change(1.2);
-                let reverse_line_height = 20.5_f32;
                 let fixed_line_height = gpui::TextStyleRefinement {
                     font_size: Some(px(15.0).into()),
                     line_height: Some(gpui::DefiniteLength::Absolute(
-                        gpui::AbsoluteLength::Pixels(px(reverse_line_height)),
+                        gpui::AbsoluteLength::Pixels(px(24.0)),
                     )),
                     ..Default::default()
                 };
@@ -5127,7 +5145,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                         editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
                     });
                 }
-                visual_cx.simulate_resize(size(px(1000.0), px(15.0 * reverse_line_height)));
+                visual_cx.simulate_resize(size(px(1000.0), px(15.0 * 24.0)));
                 draw_editor_frame(visual_cx, None);
                 let header_right_dp_1_2 = visual_cx.update(|window, cx| {
                     let header_bg = cx.theme().colors().editor_subheader_background;
@@ -5141,7 +5159,7 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                         .0
                 });
                 let right_strip_scroll_x_1_2 =
-                    place_bar_at_device_x(visual_cx, &rhs_editor, header_right_dp_1_2 + 1.0);
+                    place_bar_at_device_x(visual_cx, &rhs_editor, 3, header_right_dp_1_2 + 1.0);
                 let settled_strip_1_2 = assert_cursor_visible(
                     visual_cx,
                     &rhs_editor,
@@ -5155,8 +5173,22 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                         window,
                         cx,
                     );
-                    select_display_point(editor, 6, 80, window, cx);
+                    select_display_point(editor, 7, 80, window, cx);
                 });
+                let (reverse_line_height, reverse_raw_y, reverse_snapped_y) =
+                    rhs_editor.update(visual_cx, |editor, cx| {
+                        let position_map = editor.last_position_map.as_ref().unwrap();
+                        (
+                            position_map.line_height,
+                            editor.scroll_position(cx).y,
+                            position_map.scroll_position.y,
+                        )
+                    });
+                assert_eq!(reverse_line_height, px(24.0));
+                assert!(
+                    (reverse_raw_y as u32) >= 4 && (reverse_snapped_y as u32) < 4,
+                    "expected reverse straddle (raw >= 4, snapped < 4), got raw={reverse_raw_y}, snapped={reverse_snapped_y}"
+                );
                 assert!(
                     visual_cx.read(|cx| {
                         rhs_editor.read(cx).cursor_animations.has_active_animation()
@@ -5168,9 +5200,9 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     rhs_cursor_color,
                     "split reverse fractional straddle right-strip",
                 );
-                let scrim_bottom_1_2 = (2.0 * reverse_line_height * 1.2_f32).round()
+                let scrim_bottom_1_2 = (2.0 * f32::from(reverse_line_height) * 1.2_f32).round()
                     * (1.0 - crate::element::STICKY_HEADER_SCRIM_OPAQUE_STOP);
-                let target_row_top_1_2 = 2.0 * reverse_line_height * 1.2_f32;
+                let target_row_top_1_2 = 3.0 * f32::from(reverse_line_height) * 1.2_f32;
                 assert!(
                     reverse_straddle.top().0 >= scrim_bottom_1_2 - 1.0
                         && reverse_straddle.top().0 < target_row_top_1_2 - 1.0,

@@ -575,7 +575,7 @@ impl AxisSpring {
         }
 
         if elapsed_seconds == 0.0 {
-            return position.abs() >= SPRING_ACTIVE_EPSILON as f64;
+            return self.is_active();
         }
 
         let elapsed = elapsed_seconds as f64;
@@ -783,35 +783,67 @@ impl RectangleAnimation {
             }
         };
 
-        // Checking the unified visibility predicate before viewport clamping prevents viewport
-        // clamps from pulling an already-visible cursor back behind an occluder, making
-        // `constrain` strictly idempotent on repeated calls.
-        if is_satisfied(self.current_geometry()) {
-            return;
-        }
-
-        constrain_axis_to_viewport(
-            &mut self.center_x,
-            &mut self.width,
-            visible_device.left,
-            visible_device.right,
-            scale_factor,
-        );
-        constrain_axis_to_viewport(
-            &mut self.center_y,
-            &mut self.height,
-            visible_device.top,
-            visible_device.bottom,
-            scale_factor,
-        );
-        self.constrain_to_occluders(
+        self.constrain_to_viewport_preserving_visibility(
             visible_device,
-            target_visible,
-            occluders,
             scale_factor,
-            require_half_of_full,
-            is_satisfied,
+            &is_satisfied,
         );
+        if !is_satisfied(self.current_geometry()) {
+            self.constrain_to_occluders(
+                visible_device,
+                target_visible,
+                occluders,
+                scale_factor,
+                require_half_of_full,
+                &is_satisfied,
+            );
+            // Re-run guarded viewport clamping after occluder resolution (which may have shrunk
+            // size and unlocked a valid viewport clamp) so `constrain` reaches a fixed point in
+            // one call and is strictly idempotent.
+            self.constrain_to_viewport_preserving_visibility(
+                visible_device,
+                scale_factor,
+                &is_satisfied,
+            );
+        }
+    }
+
+    fn constrain_to_viewport_preserving_visibility(
+        &mut self,
+        visible_device: DeviceRect,
+        scale_factor: f32,
+        is_satisfied: &impl Fn(CursorGeometry) -> bool,
+    ) {
+        for _ in 0..2 {
+            let before_pass = *self;
+            for vertical in [false, true] {
+                let was_satisfied = is_satisfied(self.current_geometry());
+                let saved = *self;
+                if vertical {
+                    constrain_axis_to_viewport(
+                        &mut self.center_y,
+                        &mut self.height,
+                        visible_device.top,
+                        visible_device.bottom,
+                        scale_factor,
+                    );
+                } else {
+                    constrain_axis_to_viewport(
+                        &mut self.center_x,
+                        &mut self.width,
+                        visible_device.left,
+                        visible_device.right,
+                        scale_factor,
+                    );
+                }
+                if was_satisfied && !is_satisfied(self.current_geometry()) {
+                    *self = saved;
+                }
+            }
+            if *self == before_pass {
+                break;
+            }
+        }
     }
 
     fn constrain_to_occluders(
@@ -821,7 +853,7 @@ impl RectangleAnimation {
         occluders: &Occluders,
         scale_factor: f32,
         require_half_of_full: bool,
-        is_satisfied: impl Fn(CursorGeometry) -> bool,
+        is_satisfied: &impl Fn(CursorGeometry) -> bool,
     ) {
         let scale = scale_factor as f64;
 
@@ -2610,6 +2642,11 @@ mod tests {
             (100.004, velocity_before, ANIMATION_LENGTH_SECONDS)
         );
 
+        let mut sub_active_spring = AxisSpring::default();
+        sub_active_spring.snap(0.0);
+        sub_active_spring.retarget(0.25, ANIMATION_LENGTH_SECONDS, true);
+        assert!(!sub_active_spring.update(0.0));
+
         for (start, mid, final_size, retarget_ms, test_height) in [
             (8.0_f32, 16.0, 8.0, 16_u64, false),
             (32.0, 8.0, 16.0, 28, false),
@@ -2756,22 +2793,54 @@ mod tests {
         scroll_harness.set_scroll(0.0, 580.0);
         assert!(scroll_harness.jump(29, 0, bounds(0.0, 0.0), 16).is_none());
 
-        // Post-advance velocity throw is clamped into viewport.
-        let mut throw_harness = NoTrailHarness::new(
-            (800.0, 600.0),
-            20.0,
-            1.0,
-            logical_position(0, 14),
-            bounds_with_width(119.0, 0.0, 8.5),
-        );
-        throw_harness.jump(0, 7, bounds_with_width(59.5, 0.0, 8.5), 0);
-        throw_harness.jump(0, 0, bounds_with_width(0.0, 0.0, 8.5), 16);
-        throw_harness.jump(0, 8, bounds_with_width(70.98, 0.0, 8.5), 2);
-        throw_harness.set_scroll(70.0, 0.0);
-        let frame = throw_harness
-            .jump(0, 8, bounds_with_width(0.98, 0.0, 8.5), 16)
+        // Post-advance velocity throw (preserving velocity across <= 8-cell short retarget) clamps
+        // cleanly at x = 0 with zero backwards bounce for both full offscreen and 50% gutter throws.
+        for (scroll_x, tick_millis) in [(67.0_f64, 16_u64), (63.0, 8)] {
+            let mut throw_harness = NoTrailHarness::new(
+                (800.0, 600.0),
+                20.0,
+                1.0,
+                logical_position(0, 14),
+                bounds_with_width(119.0, 0.0, 8.5),
+            );
+            throw_harness.jump(0, 7, bounds_with_width(59.5, 0.0, 8.5), 0);
+            throw_harness.jump(0, 0, bounds_with_width(0.0, 0.0, 8.5), 16);
+            throw_harness.jump(0, 8, bounds_with_width(67.98, 0.0, 8.5), 2);
+            throw_harness.set_scroll(scroll_x, 0.0);
+            let frame = throw_harness
+                .jump(
+                    0,
+                    8,
+                    bounds_with_width(67.98 - scroll_x as f32, 0.0, 8.5),
+                    tick_millis,
+                )
+                .unwrap();
+            assert!(frame.origin.x >= px(0.0));
+            throw_harness.assert_not_covered(frame, "post-advance velocity throw");
+            if let Some(next) = throw_harness.tick(8) {
+                assert!(next.origin.x >= frame.origin.x - px(GEOMETRY_EPSILON));
+            }
+        }
+
+        // Viewport containment: 1px-clipped target still clamps far-edge cursors fully inside the
+        // viewport, and a 50%-overhanging cursor beside minimap/scrollbar clamps to 0% buried.
+        let mut clipped_target =
+            NoTrailHarness::simple((800.0, 600.0), 1.0, rectangle(509.0, 541.0, 8.0, 23.0))
+                .with_visible((0.0, 42.0, 510.0, 500.0));
+        let first = clipped_target
+            .jump(1, 1, rectangle(-1.0, 200.0, 8.0, 23.0), 0)
             .unwrap();
-        throw_harness.assert_not_covered(frame, "post-advance velocity throw");
+        assert!(first.origin.x <= px(502.0) && first.origin.y <= px(519.0));
+        clipped_target.assert_not_covered(first, "1px-clipped target viewport clamp");
+
+        let mut minimap_overhang =
+            NoTrailHarness::simple((800.0, 600.0), 1.0, rectangle(506.0, 200.0, 8.0, 23.0))
+                .with_visible((0.0, 0.0, 510.0, 600.0));
+        let first = minimap_overhang
+            .jump(1, 1, rectangle(100.0, 200.0, 8.0, 23.0), 0)
+            .unwrap();
+        assert_eq!(first.origin.x, px(502.0));
+        minimap_overhang.assert_not_covered(first, "50% minimap overhang viewport clamp");
 
         // Partially visible equal-width target is not shifted.
         let mut equal_width =
@@ -3078,26 +3147,56 @@ mod tests {
         assert_eq!(ulp_rect.current_geometry().origin.x, (-0.5_f32).next_down());
         assert_eq!(ulp_rect.current_geometry().origin.y, 0.0);
 
-        // Strict idempotency of constrain() across dt=0 re-entry: neither partially-clipped target +
-        // occluder nor oversized cursor + occluder may ratchet position, size, or velocity.
-        for (viewport_size, occluder, start, target, label) in [
+        // Strict single-call & dt=0 idempotency of constrain(): partially-clipped target +
+        // occluder, oversized cursor + occluder, and size-shrinking unlocking a post-occluder
+        // viewport clamp must all reach a fixed point in one call.
+        for (scale, viewport_size, visible_override, occluders, start, target, label) in [
             (
+                1.0_f32,
                 (800.0, 600.0),
-                (100.0, 500.0, 700.0, 96.0),
+                None,
+                &[(100.0, 500.0, 700.0, 96.0)][..],
                 rect(104.0, 592.0, 2.0, 24.0),
                 rect(95.0, 590.0, 20.0, 12.0),
                 "clipped target + occluder idempotency",
             ),
             (
+                1.0,
                 (16.0, 600.0),
-                (0.0, 0.0, 9.0, 600.0),
+                None,
+                &[(0.0, 0.0, 9.0, 600.0)][..],
                 rect(20.0, -10.0, 32.0, 23.0),
                 rect(9.0, -10.0, 6.0, 23.0),
                 "oversized cursor + occluder idempotency",
             ),
+            (
+                1.75,
+                (800.0, 120.0),
+                Some((0.0, 50.35, 728.86, 8.87)),
+                &[][..],
+                rect(-4.0363, 83.3474, 8.5, 20.0),
+                rect(399.7721, 58.6199, 16.0, 0.4),
+                "1.75x size-shrinking post-occluder viewport clamp idempotency",
+            ),
         ] {
             let mut harness =
-                NoTrailHarness::simple(viewport_size, 1.0, start).with_occluders(&[occluder]);
+                NoTrailHarness::simple(viewport_size, scale, start).with_occluders(occluders);
+            if let Some(visible) = visible_override {
+                harness = harness.with_visible(visible);
+            }
+            let prepared =
+                Occluders::new(harness.viewport.visible_bounds, &harness.occluders, scale);
+            let mut direct = RectangleAnimation::default();
+            direct.snap(CursorGeometry::from_bounds(start));
+            direct.retarget(CursorGeometry::from_bounds(target));
+            direct.constrain(harness.viewport, &prepared);
+            let after_once = direct;
+            direct.constrain(harness.viewport, &prepared);
+            assert_eq!(
+                direct, after_once,
+                "{label}: single-call constrain not idempotent"
+            );
+
             let first = harness.jump(1, 1, target, 0).expect("should animate");
             harness.assert_not_covered(first, &format!("{label} frame 0"));
             let AnimationMode::Rectangle(after_first) = harness.state.mode else {
