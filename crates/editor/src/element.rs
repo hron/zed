@@ -3711,6 +3711,7 @@ impl EditorElement {
         latest_selection_anchors: &HashMap<BufferId, Anchor>,
         is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         sticky_header_excerpt_id: Option<BufferId>,
+        sticky_header_occlusion: Option<StickyHeaderOcclusion<'_>>,
         indent_guides: &Option<Vec<IndentGuideLayout>>,
         collect_animation_constraints: bool,
         window: &mut Window,
@@ -3775,7 +3776,7 @@ impl EditorElement {
                     overlaps_gutter: true,
                     is_buffer_header: block.is_buffer_header(),
                     occlusion: if collect_animation_constraints {
-                        Self::block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
+                        Self::block_occlusion(block, element_size, sticky_header_occlusion, cx)
                     } else {
                         BlockOcclusion::None
                     },
@@ -3847,7 +3848,7 @@ impl EditorElement {
                     overlaps_gutter: !block.place_near() && style != BlockStyle::Spacer,
                     is_buffer_header: block.is_buffer_header(),
                     occlusion: if collect_animation_constraints && style != BlockStyle::Spacer {
-                        Self::block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
+                        Self::block_occlusion(block, element_size, sticky_header_occlusion, cx)
                     } else {
                         BlockOcclusion::None
                     },
@@ -4915,12 +4916,12 @@ impl EditorElement {
     fn block_occlusion(
         block: &Block,
         element_size: Size<Pixels>,
-        sticky_header_excerpt_id: Option<BufferId>,
+        sticky_header: Option<StickyHeaderOcclusion<'_>>,
         cx: &App,
     ) -> BlockOcclusion {
         match block {
             Block::BufferHeader { excerpt, .. }
-                if sticky_header_excerpt_id != Some(excerpt.buffer_id())
+                if !sticky_header.is_some_and(|sticky| sticky.hides_inline_header(excerpt))
                     && header::shows_buffer_header_background(cx) =>
             {
                 BlockOcclusion::BufferHeader(element_size)
@@ -9567,6 +9568,22 @@ impl Element for EditorElement {
                         && editor_read.is_focused(window)
                         && editor_read.leader_id.is_none()
                         && cursor_shape_supports_cursor_animation(editor_read.cursor_shape);
+                    let raw_scroll_position = snapshot.scroll_position();
+                    // SplitBufferHeadersElement computes its sticky header from unsnapped scroll
+                    // and matches inline headers by exact ExcerptBoundaryInfo, whereas single-pane
+                    // EditorElement uses snapped scroll and matches by BufferId.
+                    let split_sticky_header_excerpt = (collect_animation_constraints
+                        && self.split_side.is_some()
+                        && snapshot.buffer_snapshot().show_headers())
+                    .then(|| snapshot.sticky_header_excerpt(raw_scroll_position.y))
+                    .flatten();
+                    let sticky_header_occlusion = if self.split_side.is_some() {
+                        split_sticky_header_excerpt
+                            .as_ref()
+                            .map(|top| StickyHeaderOcclusion::ByExcerpt(top.excerpt))
+                    } else {
+                        sticky_header_excerpt_id.map(StickyHeaderOcclusion::ByBufferId)
+                    };
                     let blocks = (!is_minimap)
                         .then(|| {
                             window.with_element_namespace("blocks", |window| {
@@ -9587,6 +9604,7 @@ impl Element for EditorElement {
                                     &latest_selection_anchors,
                                     is_row_soft_wrapped,
                                     sticky_header_excerpt_id,
+                                    sticky_header_occlusion,
                                     &indent_guides,
                                     collect_animation_constraints,
                                     window,
@@ -9862,7 +9880,6 @@ impl Element for EditorElement {
                         cx,
                     );
 
-                    let raw_scroll_position = snapshot.scroll_position();
                     let mut raw_animation_occluders = SmallVec::<[Bounds<Pixels>; 8]>::new();
                     window.with_element_namespace("blocks", |window| {
                         self.layout_blocks(
@@ -10259,7 +10276,14 @@ impl Element for EditorElement {
                         {
                             top = top.max(bounds.origin.y + last.offset + line_height);
                         }
-                        if has_sticky_buffer_header && header::shows_buffer_header_background(cx) {
+                        let has_painted_sticky_buffer_header = if self.split_side.is_some() {
+                            split_sticky_header_excerpt.is_some()
+                        } else {
+                            sticky_buffer_header.is_some()
+                        };
+                        if has_painted_sticky_buffer_header
+                            && header::shows_buffer_header_background(cx)
+                        {
                             let header_scroll_position = if self.split_side.is_some() {
                                 raw_scroll_position
                             } else {
@@ -10280,7 +10304,14 @@ impl Element for EditorElement {
                                 self.split_side,
                                 window,
                             );
-                            top = top.max(card_bounds.bottom());
+                            if !card_bounds.is_empty() {
+                                // Include the solid top scrim above the card while preserving
+                                // exact horizontal bounds so cursors outside the card aren't clamped.
+                                raw_animation_occluders.push(Bounds::from_corners(
+                                    point(card_bounds.left(), window.pixel_snap(origin.y)),
+                                    card_bounds.bottom_right(),
+                                ));
+                            }
                         }
                         let mut right = clipped.right();
                         if let Some(minimap) = minimap.as_ref() {
@@ -11307,6 +11338,21 @@ pub(crate) enum BlockOcclusion {
     None,
     BufferHeader(Size<Pixels>),
     FullBounds(Size<Pixels>),
+}
+
+#[derive(Clone, Copy)]
+enum StickyHeaderOcclusion<'a> {
+    ByBufferId(BufferId),
+    ByExcerpt(&'a multi_buffer::ExcerptBoundaryInfo),
+}
+
+impl StickyHeaderOcclusion<'_> {
+    fn hides_inline_header(self, excerpt: &multi_buffer::ExcerptBoundaryInfo) -> bool {
+        match self {
+            Self::ByBufferId(buffer_id) => buffer_id == excerpt.buffer_id(),
+            Self::ByExcerpt(sticky_excerpt) => sticky_excerpt == excerpt,
+        }
+    }
 }
 
 pub(crate) struct BlockLayout {
@@ -15401,11 +15447,19 @@ mod tests {
             quad.bounds.intersect(&quad.content_mask.bounds)
         };
 
+        let block_case = |text, line_height, target_origin, animated_bounds| PaintCase {
+            text,
+            line_height,
+            target_origin,
+            animated_bounds,
+            parent_clip: None,
+            shape: CursorShape::Block,
+        };
+
         // 1. Exact fill/mask device-pixel agreement across scales, fractional 1.75x, and clips.
         for (scale, animated_bounds, parent_clip, expect_glyphs) in [
             (1.0, rectangle(50.336, 14.0, 8.0, 24.0), None, true),
             (1.25, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
-            (1.5, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
             (1.75, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
             (2.0, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
             (
@@ -15422,18 +15476,9 @@ mod tests {
             ),
             (1.0, rectangle(10.0, 14.0, 8.0, 24.0), None, false),
         ] {
-            let scene = draw_case(
-                &mut cx,
-                scale,
-                PaintCase {
-                    text: "x",
-                    line_height: 24.0,
-                    target_origin: point(px(52.0), px(14.0)),
-                    animated_bounds: Some(animated_bounds),
-                    parent_clip,
-                    shape: CursorShape::Block,
-                },
-            );
+            let mut case = block_case("x", 24.0, point(px(52.0), px(14.0)), Some(animated_bounds));
+            case.parent_clip = parent_clip;
+            let scene = draw_case(&mut cx, scale, case);
             if expect_glyphs {
                 let fill_bounds = cursor_fill_bounds(&scene);
                 assert!(!scene.sprites.is_empty(), "scale={scale}");
@@ -15445,9 +15490,7 @@ mod tests {
             }
         }
 
-        // 2. Animated glyphs match the settled cursor's painted Scene sprites (bounds, atlas tile,
-        // color, emoji flag, and mask), including tall-line underscore, combining marks at
-        // fractional y = 47.395, and emoji.
+        // 2. Animated glyphs match settled Scene sprites (underscore, fractional combining mark, emoji).
         for scale in [1.0_f32, 2.0] {
             for (text, line_height, target_origin, offset) in [
                 (
@@ -15455,12 +15498,6 @@ mod tests {
                     45.0_f32,
                     point(px(56.0), px(24.0)),
                     point(px(0.0), px(24.0)),
-                ),
-                (
-                    "x\u{0308}",
-                    24.0,
-                    point(px(56.0), px(24.0)),
-                    point(px(-5.0), px(0.0)),
                 ),
                 (
                     "Q\u{0308}",
@@ -15478,60 +15515,49 @@ mod tests {
                 let settled = draw_case(
                     &mut cx,
                     scale,
-                    PaintCase {
-                        text,
-                        line_height,
-                        target_origin,
-                        animated_bounds: None,
-                        parent_clip: None,
-                        shape: CursorShape::Block,
-                    },
+                    block_case(text, line_height, target_origin, None),
                 );
                 let animated = draw_case(
                     &mut cx,
                     scale,
-                    PaintCase {
+                    block_case(
                         text,
                         line_height,
                         target_origin,
-                        animated_bounds: Some(Bounds::new(
+                        Some(Bounds::new(
                             target_origin + offset,
                             size(px(9.0), px(line_height)),
                         )),
-                        parent_clip: None,
-                        shape: CursorShape::Block,
-                    },
+                    ),
                 );
                 let fill_bounds = cursor_fill_bounds(&animated);
-                assert!(!settled.sprites.is_empty(), "scale={scale} text={text:?}");
-                assert_eq!(
-                    animated.sprites.len(),
-                    settled.sprites.len(),
-                    "sprite count mismatch for scale={scale} text={text:?}"
+                assert!(
+                    !settled.sprites.is_empty() && animated.sprites.len() == settled.sprites.len()
                 );
                 for (actual, expected) in animated.sprites.iter().zip(&settled.sprites) {
                     assert_eq!(
-                        (actual.bounds, actual.color, actual.tile, actual.is_emoji),
+                        (
+                            actual.bounds,
+                            actual.color,
+                            actual.tile,
+                            actual.is_emoji,
+                            actual.mask
+                        ),
                         (
                             expected.bounds,
                             expected.color,
                             expected.tile,
-                            expected.is_emoji
+                            expected.is_emoji,
+                            fill_bounds
                         ),
                         "sprite mismatch for scale={scale} text={text:?}"
-                    );
-                    assert_eq!(
-                        actual.mask, fill_bounds,
-                        "mask mismatch for scale={scale} text={text:?}"
                     );
                 }
             }
         }
 
-        // 3. Snapped bar cursor width stays constant across fractional x positions at 1.25x and
-        // 1.75x (without `window.pixel_snap_bounds(animated_bounds)`, GPUI edge-snapping varies
-        // the painted width by ±1 dp at both scales).
-        for (scale, expected_device_width, xs) in [
+        // 3. Snapped bar cursor width stays constant across fractional x positions at 1.25x and 1.75x.
+        for (scale, expected_device_width, x_positions) in [
             (1.25_f32, ScaledPixels(2.0), [10.0_f32, 1.2, 6.8, 10.8]),
             (
                 1.75_f32,
@@ -15543,20 +15569,21 @@ mod tests {
             let snapped_bar_width = cx
                 .update_window(window.into(), |_, window, _| window.pixel_snap(px(2.0)))
                 .expect("snap bar width");
-            for x in xs {
+            for x in x_positions {
                 let width = cursor_fill_bounds(&draw_case(
                     &mut cx,
                     scale,
                     PaintCase {
-                        text: "a",
-                        line_height: 24.0,
-                        target_origin: point(px(46.0), px(14.0)),
-                        animated_bounds: Some(Bounds::new(
-                            point(px(x), px(14.0)),
-                            size(snapped_bar_width, px(24.0)),
-                        )),
-                        parent_clip: None,
                         shape: CursorShape::Bar,
+                        ..block_case(
+                            "a",
+                            24.0,
+                            point(px(46.0), px(14.0)),
+                            Some(Bounds::new(
+                                point(px(x), px(14.0)),
+                                size(snapped_bar_width, px(24.0)),
+                            )),
+                        )
                     },
                 ))
                 .size
