@@ -3983,7 +3983,7 @@ impl EditorElement {
             {
                 match block.occlusion {
                     BlockOcclusion::None => {}
-                    BlockOcclusion::BufferHeader(size) => {
+                    BlockOcclusion::BufferHeader => {
                         // SplitBufferHeadersElement positions headers using the unsnapped
                         // scroll position and pre-subtracts right_margin before Taffy layout.
                         let header_origin = if self.split_side.is_some() {
@@ -4000,7 +4000,7 @@ impl EditorElement {
                         };
                         occluders.push(header::buffer_header_card_bounds(
                             header_origin,
-                            size.width,
+                            hitbox.size.width,
                             editor_margins.right,
                             self.split_side.is_none(),
                             line_height,
@@ -4924,10 +4924,10 @@ impl EditorElement {
                 if sticky_header_excerpt_id != Some(excerpt.buffer_id())
                     && header::shows_buffer_header_background(cx) =>
             {
-                BlockOcclusion::BufferHeader(element_size)
+                BlockOcclusion::BufferHeader
             }
             Block::FoldedBuffer { .. } if header::shows_buffer_header_background(cx) => {
-                BlockOcclusion::BufferHeader(element_size)
+                BlockOcclusion::BufferHeader
             }
             Block::Custom(_) => BlockOcclusion::FullBounds(element_size),
             _ => BlockOcclusion::None,
@@ -11339,7 +11339,7 @@ impl PositionMap {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlockOcclusion {
     None,
-    BufferHeader(Size<Pixels>),
+    BufferHeader,
     FullBounds(Size<Pixels>),
 }
 
@@ -15450,6 +15450,10 @@ mod tests {
             (1.25, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
             (1.75, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
             (2.0, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
+            // Snapped edges that land a float ULP off an integer device pixel after scaling; without
+            // the text-mask inset, the content mask's floor (1.2x) or ceil (1.75x) grows by a pixel.
+            (1.2, rectangle(52.5, 14.0, 8.0, 24.0), None, true),
+            (1.75, rectangle(58.857143, 14.0, 8.0, 24.0), None, true),
             (
                 1.75,
                 rectangle(53.664465, 14.0, 8.0, 24.0),

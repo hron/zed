@@ -562,20 +562,28 @@ impl AxisSpring {
     }
 
     fn update(&mut self, elapsed_seconds: f32) -> bool {
-        let position = self.target - self.current;
         if !elapsed_seconds.is_finite()
             || elapsed_seconds < 0.0
             || !self.animation_length.is_finite()
             || self.animation_length <= elapsed_seconds
-            || position.abs() < SPRING_RESET_EPSILON as f64
         {
             self.current = self.target;
             self.velocity = 0.0;
             return false;
         }
 
+        // A zero-length tick (e.g. a re-render within the same frame) must not mutate state;
+        // otherwise snapping a sub-epsilon residual here would make the painted rectangle depend
+        // on how many times a frame was laid out.
         if elapsed_seconds == 0.0 {
             return self.is_active();
+        }
+
+        let position = self.target - self.current;
+        if position.abs() < SPRING_RESET_EPSILON as f64 {
+            self.current = self.target;
+            self.velocity = 0.0;
+            return false;
         }
 
         let elapsed = elapsed_seconds as f64;
@@ -2647,6 +2655,13 @@ mod tests {
         sub_active_spring.retarget(0.25, ANIMATION_LENGTH_SECONDS, true);
         assert!(!sub_active_spring.update(0.0));
 
+        let mut sub_epsilon_spring = AxisSpring::default();
+        sub_epsilon_spring.snap(100.0);
+        sub_epsilon_spring.retarget(100.0005, 0.125, true);
+        let before_zero_tick = sub_epsilon_spring;
+        assert!(!sub_epsilon_spring.update(0.0));
+        assert_eq!(sub_epsilon_spring, before_zero_tick);
+
         for (start, mid, final_size, retarget_ms, test_height) in [
             (8.0_f32, 16.0, 8.0, 16_u64, false),
             (32.0, 8.0, 16.0, 28, false),
@@ -3178,6 +3193,15 @@ mod tests {
                 rect(399.7721, 58.6199, 16.0, 0.4),
                 "1.75x size-shrinking post-occluder viewport clamp idempotency",
             ),
+            (
+                1.0,
+                (400.0, 400.0),
+                None,
+                &[(3.0, 396.0, 9.0, 4.0)][..],
+                rect(-4.0, 396.0, 8.0, 8.0),
+                rect(393.0, 200.0, 8.0, 8.0),
+                "Y clamp unlocking X clamp needs a second viewport pass",
+            ),
         ] {
             let mut harness =
                 NoTrailHarness::simple(viewport_size, scale, start).with_occluders(occluders);
@@ -3213,6 +3237,42 @@ mod tests {
             );
             harness.assert_animates_uncovered(16, label);
         }
+
+        let two_pass_harness =
+            NoTrailHarness::simple((400.0, 400.0), 1.0, rect(0.0, 0.0, 8.0, 8.0))
+                .with_occluders(&[(3.0, 396.0, 9.0, 4.0)]);
+        let two_pass_occluders = Occluders::new(
+            two_pass_harness.viewport.visible_bounds,
+            &two_pass_harness.occluders,
+            1.0,
+        );
+        let mut two_pass = RectangleAnimation::default();
+        two_pass.snap(CursorGeometry::from_bounds(rect(-4.0, 396.0, 8.0, 8.0)));
+        two_pass.retarget(CursorGeometry::from_bounds(rect(393.0, 200.0, 8.0, 8.0)));
+        two_pass.constrain(two_pass_harness.viewport, &two_pass_occluders);
+        assert_eq!(two_pass.current_bounds(), rect(0.0, 392.0, 8.0, 8.0));
+
+        // A dt=0 re-render after several frames must not snap a sub-epsilon residual on one axis
+        // and thereby change the occluder resolution of the painted rectangle.
+        let mut reentry = NoTrailHarness::simple((200.0, 200.0), 1.0, rect(20.0, 27.0, 8.0, 6.0))
+            .with_occluders(&[(0.0, 20.0, 59.0, 180.0), (59.0, 21.0, 200.0, 180.0)]);
+        reentry
+            .jump(1, 1, rect(170.0, 16.4998, 8.0, 9.5003), 0)
+            .expect("should animate");
+        let mut last_frame = None;
+        for _ in 0..6 {
+            last_frame = reentry.tick(16);
+        }
+        let last_frame = last_frame.expect("should still be animating after six frames");
+        let AnimationMode::Rectangle(before_reentry) = reentry.state.mode else {
+            panic!("expected rectangle mode");
+        };
+        let reentered_frame = reentry.tick(0).expect("should remain active at dt=0");
+        let AnimationMode::Rectangle(after_reentry) = reentry.state.mode else {
+            panic!("expected rectangle mode");
+        };
+        assert_eq!(reentered_frame, last_frame);
+        assert_eq!(after_reentry, before_reentry);
 
         // Diagonal move across a partial-width occluder exits horizontally without snapping Y.
         for (target_y, max_intermediate_y) in [(150.0_f32, 149.0_f32), (185.0, 180.0)] {
