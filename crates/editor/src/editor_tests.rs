@@ -5600,6 +5600,135 @@ async fn test_cursor_animation_no_trail_opaque_custom_block(cx: &mut TestAppCont
             editor.move_down(&Default::default(), window, cx);
         },
     );
+
+    // 20 stacked 1-line inline BlockPlacement::Near blocks: moving down and up at 30 ms/step
+    // across Bar/Block and 1x..2x must exit horizontally rather than getting hidden by adjacent blocks.
+    let stacked_state = format!(
+        "{}ˇa\n{}{}",
+        "a".repeat(50),
+        "x\nxx\n".repeat(10),
+        "a".repeat(51)
+    );
+    for shape in [CursorShape::Bar, CursorShape::Block] {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let mut editor_cx = EditorTestContext::new(cx).await;
+            let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
+            editor_cx.simulate_window_scale_factor_change(window, scale);
+            editor_cx.set_state(&stacked_state);
+            editor_cx.update_editor(|editor, _, cx| {
+                editor.set_text_style_refinement(gpui::TextStyleRefinement {
+                    line_height: Some(gpui::DefiniteLength::Absolute(
+                        gpui::AbsoluteLength::Pixels(px(20.0)),
+                    )),
+                    ..Default::default()
+                });
+                editor.set_cursor_shape(shape, cx);
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let blocks = (1..=20).map(|row| BlockProperties {
+                    placement: BlockPlacement::Near(snapshot.anchor_before(Point::new(row, 0))),
+                    height: Some(1),
+                    style: BlockStyle::Flex,
+                    render: Arc::new(move |cx| {
+                        div()
+                            .w(px(500.0))
+                            .h(cx.line_height)
+                            .bg(inline_block_color)
+                            .into_any_element()
+                    }),
+                    priority: 0,
+                });
+                editor.insert_blocks(blocks, None, cx);
+            });
+            let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut editor_cx);
+            assert_eq!(line_height, px(20.0));
+            editor_cx.simulate_window_resize(window, size(px(1000.0), px(620.0)));
+            // First draw shrinks visible 1-line Near blocks inline (height 0); second draw
+            // pulls any remaining blocks into view and settles them inline as well.
+            draw_editor_frame(&mut editor_cx, None);
+            draw_editor_frame(&mut editor_cx, None);
+            let start_left = editor_cx.update(|window, cx| {
+                let start = assert_painted_cursor_visible(
+                    &editor,
+                    window,
+                    cx,
+                    cursor_color,
+                    None,
+                    &format!("stacked inline near start {shape:?} {scale}x"),
+                );
+                let inline_quads: Vec<_> = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.background.as_solid() == Some(inline_block_color))
+                    .collect();
+                assert_eq!(
+                    inline_quads.len(),
+                    20,
+                    "expected all 20 inline Near blocks to render ({shape:?} {scale}x)"
+                );
+                assert!(
+                    inline_quads.iter().all(|quad| {
+                        quad.bounds.left() < start.left() && quad.bounds.right() > start.right()
+                    }),
+                    "expected all 20 inline Near blocks to span start column ({shape:?} {scale}x)"
+                );
+                start.left()
+            });
+
+            assert_repeated_moves_stay_visible(
+                &editor,
+                &mut editor_cx,
+                cursor_color,
+                (20, 1, 30),
+                &format!("stacked inline near down {shape:?} {scale}x"),
+                |_, editor, window, cx| {
+                    editor.move_down(&Default::default(), window, cx);
+                },
+            );
+
+            // Step onto the bottom 51-char line (preserving goal column 50), settle in 33 ms
+            // frames (since each frame clamps dt to MAX_FRAME_DURATION), then sweep back up.
+            editor_cx.update_editor(|editor, window, cx| {
+                editor.move_down(&Default::default(), window, cx);
+            });
+            for _ in 0..30 {
+                if !editor.read_with(&*editor_cx, |editor, _| {
+                    editor.cursor_animations.has_active_animation()
+                }) {
+                    break;
+                }
+                draw_editor_frame(&mut editor_cx, Some(33));
+            }
+            editor_cx.update(|window, cx| {
+                assert!(
+                    !editor.read(cx).cursor_animations.has_active_animation(),
+                    "expected bottom cursor to settle before sweeping up ({shape:?} {scale}x)"
+                );
+                let bottom = assert_painted_cursor_visible(
+                    &editor,
+                    window,
+                    cx,
+                    cursor_color,
+                    None,
+                    &format!("stacked inline near bottom {shape:?} {scale}x"),
+                );
+                assert_eq!(
+                    bottom.left(),
+                    start_left,
+                    "expected bottom cursor to settle at column 50 ({shape:?} {scale}x)"
+                );
+            });
+            assert_repeated_moves_stay_visible(
+                &editor,
+                &mut editor_cx,
+                cursor_color,
+                (20, 1, 30),
+                &format!("stacked inline near up {shape:?} {scale}x"),
+                |_, editor, window, cx| {
+                    editor.move_up(&Default::default(), window, cx);
+                },
+            );
+        }
+    }
 }
 
 #[gpui::test]

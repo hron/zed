@@ -18,8 +18,8 @@ use crate::{
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{
-        AnimatedCursor, CursorViewport, LogicalCursorPosition, Occluders,
-        animated_corners_overlap_target,
+        AnimatedCursor, CursorViewport, DeviceContentMask, DeviceRect, LogicalCursorPosition,
+        Occluders, animated_corners_overlap_target,
     },
     display_map::{
         Block, BlockContext, BlockStyle, ChunkRendererId, DisplaySnapshot, EditorMargins,
@@ -11549,24 +11549,29 @@ impl CursorLayout {
                 }
                 window.paint_quad(fill(bounds, self.color));
 
-                if bounds.intersects(&target_bounds)
-                    && let Some(block_text) = &self.block_text
+                if let Some(block_text) = &self.block_text
                     && let Some(color) = self.block_text_color
                 {
-                    let text_mask = bounds.inset(px(0.25 / window.scale_factor()));
-                    if !text_mask.is_empty() {
-                        window.with_content_mask(
-                            Some(ContentMask { bounds: text_mask }),
-                            |window| {
-                                paint_block_text_glyphs(
-                                    block_text,
-                                    color,
-                                    self.origin + origin,
-                                    self.line_height,
-                                    window,
-                                );
-                            },
-                        );
+                    let scale_factor = window.scale_factor();
+                    let animated_device = DeviceRect::from_edges(bounds, scale_factor);
+                    let target_device = DeviceRect::from_edges(target_bounds, scale_factor);
+                    if !animated_device.intersect(target_device).is_empty() {
+                        let text_mask = match animated_device
+                            .content_mask_within(window.content_mask().bounds, scale_factor)
+                        {
+                            DeviceContentMask::Empty => return,
+                            DeviceContentMask::Parent => None,
+                            DeviceContentMask::Clip(bounds) => Some(ContentMask { bounds }),
+                        };
+                        window.with_content_mask(text_mask, |window| {
+                            paint_block_text_glyphs(
+                                block_text,
+                                color,
+                                self.origin + origin,
+                                self.line_height,
+                                window,
+                            );
+                        });
                     }
                 }
                 return;
@@ -15445,30 +15450,100 @@ mod tests {
         };
 
         // 1. Exact fill/mask device-pixel agreement across scales, fractional 1.75x, and clips.
-        for (scale, animated_bounds, parent_clip, expect_glyphs) in [
-            (1.0, rectangle(50.336, 14.0, 8.0, 24.0), None, true),
-            (1.25, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
-            (1.75, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
-            (2.0, rectangle(53.664465, 14.0, 8.0, 24.0), None, true),
-            // Snapped edges that land a float ULP off an integer device pixel after scaling; without
-            // the text-mask inset, the content mask's floor (1.2x) or ceil (1.75x) grows by a pixel.
-            (1.2, rectangle(52.5, 14.0, 8.0, 24.0), None, true),
-            (1.75, rectangle(58.857143, 14.0, 8.0, 24.0), None, true),
+        for (scale, target_origin, animated_bounds, parent_clip, expect_glyphs) in [
+            (
+                1.0,
+                point(px(52.0), px(14.0)),
+                rectangle(50.336, 14.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            (
+                1.25,
+                point(px(52.0), px(14.0)),
+                rectangle(53.664465, 14.0, 8.0, 24.0),
+                None,
+                true,
+            ),
             (
                 1.75,
+                point(px(52.0), px(14.0)),
+                rectangle(53.664465, 14.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            (
+                2.0,
+                point(px(52.0), px(14.0)),
+                rectangle(53.664465, 14.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            // Snapped edges that land a float ULP off an integer device pixel after scaling;
+            // the content mask's floor (1.2x) and ceil (1.75x) must stay exact without drifting.
+            (
+                1.2,
+                point(px(52.0), px(14.0)),
+                rectangle(52.5, 14.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            (
+                1.75,
+                point(px(52.0), px(14.0)),
+                rectangle(58.857143, 14.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            // Adjacent 9px blocks at 1.5x occupy disjoint device columns [82, 95) and [95, 108)
+            // despite a 1-ULP logical overlap (63.333336 > 63.333332); must paint no glyphs.
+            (
+                1.5,
+                point(px(55.0), px(14.0)),
+                rectangle(95.0 / 1.5, 14.0, 9.0, 24.0),
+                None,
+                false,
+            ),
+            // Parent clip exposing only device column [94, 95) at 1.5x (floor(63.25 * 1.5) = 94):
+            // a fixed 0.25-dp inset would make the logical mask intersection empty and drop the glyph.
+            (
+                1.5,
+                point(px(55.0), px(0.0)),
+                rectangle(55.0, 1.0, 9.0, 24.0),
+                Some(rectangle(63.25, 0.0, 100.0, 48.0)),
+                true,
+            ),
+            // Parent clip strictly inside the animated cursor exercises the pass-through path.
+            (
+                1.5,
+                point(px(55.0), px(14.0)),
+                rectangle(55.0, 14.0, 9.0, 24.0),
+                Some(rectangle(57.0, 16.0, 4.0, 10.0)),
+                true,
+            ),
+            (
+                1.75,
+                point(px(52.0), px(14.0)),
                 rectangle(53.664465, 14.0, 8.0, 24.0),
                 Some(rectangle(56.0, 14.0, 50.0, 24.0)),
                 true,
             ),
             (
                 1.75,
+                point(px(52.0), px(14.0)),
                 rectangle(53.664465, 14.0, 8.0, 24.0),
                 Some(rectangle(120.0, 14.0, 50.0, 24.0)),
                 false,
             ),
-            (1.0, rectangle(10.0, 14.0, 8.0, 24.0), None, false),
+            (
+                1.0,
+                point(px(52.0), px(14.0)),
+                rectangle(10.0, 14.0, 8.0, 24.0),
+                None,
+                false,
+            ),
         ] {
-            let mut case = block_case("x", 24.0, point(px(52.0), px(14.0)), Some(animated_bounds));
+            let mut case = block_case("x", 24.0, target_origin, Some(animated_bounds));
             case.parent_clip = parent_clip;
             let scene = draw_case(&mut cx, scale, case);
             if expect_glyphs {
@@ -15481,6 +15556,29 @@ mod tests {
                 assert!(scene.sprites.is_empty(), "scale={scale}");
             }
         }
+
+        // Shifting the parent clip within device column 94 at 1.5x preserves both the visible fill
+        // and the painted glyph sprites.
+        let mut clip_63_25 = block_case(
+            "x",
+            24.0,
+            point(px(55.0), px(0.0)),
+            Some(rectangle(55.0, 1.0, 9.0, 24.0)),
+        );
+        clip_63_25.parent_clip = Some(rectangle(63.25, 0.0, 100.0, 48.0));
+        let mut clip_63_125 = clip_63_25.clone();
+        clip_63_125.parent_clip = Some(rectangle(63.125, 0.0, 100.0, 48.0));
+        let scene_63_25 = draw_case(&mut cx, 1.5, clip_63_25);
+        let scene_63_125 = draw_case(&mut cx, 1.5, clip_63_125);
+        assert_eq!(
+            cursor_fill_bounds(&scene_63_25).left(),
+            gpui::ScaledPixels::from(94.0)
+        );
+        assert_eq!(
+            cursor_fill_bounds(&scene_63_25).right(),
+            gpui::ScaledPixels::from(95.0)
+        );
+        assert_eq!(scene_63_25.sprites, scene_63_125.sprites);
 
         // 2. Animated glyphs match settled Scene sprites (underscore, fractional combining mark, emoji).
         for scale in [1.0_f32, 2.0] {

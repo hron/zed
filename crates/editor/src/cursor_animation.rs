@@ -113,7 +113,7 @@ fn snap_device_pixel(logical: f32, scale_factor: f32) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DeviceRect {
+pub(crate) struct DeviceRect {
     left: f32,
     top: f32,
     right: f32,
@@ -134,7 +134,7 @@ impl DeviceRect {
         }
     }
 
-    fn from_edges(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
+    pub(crate) fn from_edges(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
         Self {
             left: snap_device_pixel(bounds.left().into(), scale_factor),
             top: snap_device_pixel(bounds.top().into(), scale_factor),
@@ -143,7 +143,33 @@ impl DeviceRect {
         }
     }
 
-    fn intersect(self, other: Self) -> Self {
+    pub(crate) fn from_cover(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
+        if bounds.is_empty()
+            || !scale_factor.is_finite()
+            || scale_factor <= 0.0
+            || !f32::from(bounds.origin.x).is_finite()
+            || !f32::from(bounds.origin.y).is_finite()
+            || !f32::from(bounds.size.width).is_finite()
+            || !f32::from(bounds.size.height).is_finite()
+        {
+            return Self::default();
+        }
+        let left = (f32::from(bounds.left()) * scale_factor).floor();
+        let top = (f32::from(bounds.top()) * scale_factor).floor();
+        let right = (f32::from(bounds.right()) * scale_factor).ceil().max(left);
+        let bottom = (f32::from(bounds.bottom()) * scale_factor).ceil().max(top);
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::default();
+        }
         Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -152,8 +178,15 @@ impl DeviceRect {
         }
     }
 
-    fn is_empty(self) -> bool {
-        self.right <= self.left || self.bottom <= self.top
+    pub(crate) fn is_empty(self) -> bool {
+        !(self.left < self.right && self.top < self.bottom)
+    }
+
+    fn is_finite(self) -> bool {
+        self.left.is_finite()
+            && self.top.is_finite()
+            && self.right.is_finite()
+            && self.bottom.is_finite()
     }
 
     fn area(self) -> f32 {
@@ -167,6 +200,207 @@ impl DeviceRect {
             (self.left, self.right)
         }
     }
+
+    /// Returns a logical mask whose intersection with `parent_mask` covers the exact same device
+    /// pixels as `self.intersect(Self::from_cover(parent_mask, scale_factor))`.
+    pub(crate) fn content_mask_within(
+        self,
+        parent_mask: Bounds<Pixels>,
+        scale_factor: f32,
+    ) -> DeviceContentMask {
+        if !self.is_finite() || self.is_empty() || !scale_factor.is_finite() || scale_factor <= 0.0
+        {
+            return DeviceContentMask::Empty;
+        }
+        let parent_device = Self::from_cover(parent_mask, scale_factor);
+        if !parent_device.is_finite() || parent_device.is_empty() {
+            return DeviceContentMask::Empty;
+        }
+        let visible = self.intersect(parent_device);
+        if !visible.is_finite() || visible.is_empty() {
+            return DeviceContentMask::Empty;
+        }
+        if visible == parent_device {
+            return DeviceContentMask::Parent;
+        }
+        let Some((origin_x, width)) = mask_span_within(
+            visible.left,
+            visible.right,
+            f32::from(parent_mask.origin.x),
+            f32::from(parent_mask.size.width),
+            parent_device.left,
+            parent_device.right,
+            scale_factor,
+        ) else {
+            return DeviceContentMask::Empty;
+        };
+        let Some((origin_y, height)) = mask_span_within(
+            visible.top,
+            visible.bottom,
+            f32::from(parent_mask.origin.y),
+            f32::from(parent_mask.size.height),
+            parent_device.top,
+            parent_device.bottom,
+            scale_factor,
+        ) else {
+            return DeviceContentMask::Empty;
+        };
+        DeviceContentMask::Clip(Bounds::new(
+            point(px(origin_x), px(origin_y)),
+            size(px(width), px(height)),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DeviceContentMask {
+    Empty,
+    Parent,
+    Clip(Bounds<Pixels>),
+}
+
+fn logical_at_or_above_device_pixel(device_pixel: f32, scale_factor: f32) -> f32 {
+    if device_pixel == 0.0 {
+        return 0.0;
+    }
+    let mut logical = device_pixel / scale_factor;
+    for _ in 0..8 {
+        if !logical.is_finite() || (logical * scale_factor).floor() >= device_pixel {
+            break;
+        }
+        logical = logical.next_up();
+    }
+    for _ in 0..8 {
+        if !logical.is_finite() {
+            break;
+        }
+        let previous = logical.next_down();
+        if !previous.is_finite() || (previous * scale_factor).floor() < device_pixel {
+            break;
+        }
+        logical = previous;
+    }
+    logical
+}
+
+fn logical_at_or_below_device_pixel(device_pixel: f32, scale_factor: f32) -> f32 {
+    if device_pixel == 0.0 {
+        return 0.0;
+    }
+    let mut logical = device_pixel / scale_factor;
+    for _ in 0..8 {
+        if !logical.is_finite() || (logical * scale_factor).ceil() <= device_pixel {
+            break;
+        }
+        logical = logical.next_down();
+    }
+    for _ in 0..8 {
+        if !logical.is_finite() {
+            break;
+        }
+        let next = logical.next_up();
+        if !next.is_finite() || (next * scale_factor).ceil() > device_pixel {
+            break;
+        }
+        logical = next;
+    }
+    logical
+}
+
+fn mask_span_within(
+    visible_start: f32,
+    visible_end: f32,
+    parent_origin: f32,
+    parent_size: f32,
+    parent_device_start: f32,
+    parent_device_end: f32,
+    scale_factor: f32,
+) -> Option<(f32, f32)> {
+    let parent_end = parent_origin + parent_size;
+    let mut start = if visible_start == parent_device_start {
+        parent_origin
+    } else {
+        logical_at_or_above_device_pixel(visible_start, scale_factor)
+    };
+    let end = if visible_end == parent_device_end {
+        parent_end
+    } else {
+        logical_at_or_below_device_pixel(visible_end, scale_factor)
+    };
+    if !start.is_finite() || !end.is_finite() || end <= start {
+        return None;
+    }
+
+    let mut span_size = if start == parent_origin && end == parent_end {
+        parent_size
+    } else {
+        end - start
+    };
+    for _ in 0..8 {
+        if span_size <= 0.0 {
+            return None;
+        }
+        // Mirror GPUI's `Bounds::intersect` + `Window::cover_bounds` so rounding in
+        // `origin + (end - origin)` neither expands nor shrinks the resulting device-pixel mask.
+        let intersected_start = start.max(parent_origin);
+        let intersected_end = (start + span_size).min(parent_end).max(intersected_start);
+        let intersected_size = intersected_end - intersected_start;
+        if intersected_size <= 0.0 {
+            return None;
+        }
+        let rounded_end = intersected_start + intersected_size;
+        let covered_start = (intersected_start * scale_factor).floor();
+        let covered_end = (rounded_end * scale_factor).ceil().max(covered_start);
+        if covered_start == visible_start && covered_end == visible_end {
+            return Some((start, span_size));
+        }
+        if covered_end > visible_end {
+            let reduced_end = rounded_end.next_down();
+            let next_size = reduced_end - start;
+            span_size = if next_size < span_size {
+                next_size
+            } else {
+                span_size.next_down()
+            };
+        } else if covered_start == visible_start && covered_end < visible_end {
+            if start + span_size < end {
+                span_size = span_size.next_up();
+            } else {
+                let deficit = end - rounded_end;
+                let jumped = if deficit > 0.0 {
+                    start + deficit
+                } else {
+                    start
+                };
+                let mut next_start = if jumped > start {
+                    jumped
+                } else {
+                    start.next_up()
+                };
+                if !next_start.is_finite()
+                    || next_start >= end
+                    || (next_start * scale_factor).floor() != visible_start
+                {
+                    let upper_limit =
+                        logical_at_or_above_device_pixel(visible_start + 1.0, scale_factor)
+                            .min(end);
+                    next_start = start + (upper_limit - start) * 0.5;
+                }
+                if !next_start.is_finite()
+                    || next_start <= start
+                    || next_start >= end
+                    || (next_start * scale_factor).floor() != visible_start
+                {
+                    return None;
+                }
+                start = next_start;
+                span_size = end - start;
+            }
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3165,7 +3399,16 @@ mod tests {
         // Strict single-call & dt=0 idempotency of constrain(): partially-clipped target +
         // occluder, oversized cursor + occluder, and size-shrinking unlocking a post-occluder
         // viewport clamp must all reach a fixed point in one call.
-        for (scale, viewport_size, visible_override, occluders, start, target, label) in [
+        for (
+            scale,
+            viewport_size,
+            visible_override,
+            occluders,
+            start,
+            target,
+            expected_bounds,
+            label,
+        ) in [
             (
                 1.0_f32,
                 (800.0, 600.0),
@@ -3173,6 +3416,7 @@ mod tests {
                 &[(100.0, 500.0, 700.0, 96.0)][..],
                 rect(104.0, 592.0, 2.0, 24.0),
                 rect(95.0, 590.0, 20.0, 12.0),
+                None,
                 "clipped target + occluder idempotency",
             ),
             (
@@ -3182,6 +3426,7 @@ mod tests {
                 &[(0.0, 0.0, 9.0, 600.0)][..],
                 rect(20.0, -10.0, 32.0, 23.0),
                 rect(9.0, -10.0, 6.0, 23.0),
+                None,
                 "oversized cursor + occluder idempotency",
             ),
             (
@@ -3191,6 +3436,7 @@ mod tests {
                 &[][..],
                 rect(-4.0363, 83.3474, 8.5, 20.0),
                 rect(399.7721, 58.6199, 16.0, 0.4),
+                None,
                 "1.75x size-shrinking post-occluder viewport clamp idempotency",
             ),
             (
@@ -3200,6 +3446,7 @@ mod tests {
                 &[(3.0, 396.0, 9.0, 4.0)][..],
                 rect(-4.0, 396.0, 8.0, 8.0),
                 rect(393.0, 200.0, 8.0, 8.0),
+                Some(rect(0.0, 392.0, 8.0, 8.0)),
                 "Y clamp unlocking X clamp needs a second viewport pass",
             ),
         ] {
@@ -3215,6 +3462,9 @@ mod tests {
             direct.retarget(CursorGeometry::from_bounds(target));
             direct.constrain(harness.viewport, &prepared);
             let after_once = direct;
+            if let Some(expected) = expected_bounds {
+                assert_eq!(after_once.current_bounds(), expected, "{label}");
+            }
             direct.constrain(harness.viewport, &prepared);
             assert_eq!(
                 direct, after_once,
@@ -3237,20 +3487,6 @@ mod tests {
             );
             harness.assert_animates_uncovered(16, label);
         }
-
-        let two_pass_harness =
-            NoTrailHarness::simple((400.0, 400.0), 1.0, rect(0.0, 0.0, 8.0, 8.0))
-                .with_occluders(&[(3.0, 396.0, 9.0, 4.0)]);
-        let two_pass_occluders = Occluders::new(
-            two_pass_harness.viewport.visible_bounds,
-            &two_pass_harness.occluders,
-            1.0,
-        );
-        let mut two_pass = RectangleAnimation::default();
-        two_pass.snap(CursorGeometry::from_bounds(rect(-4.0, 396.0, 8.0, 8.0)));
-        two_pass.retarget(CursorGeometry::from_bounds(rect(393.0, 200.0, 8.0, 8.0)));
-        two_pass.constrain(two_pass_harness.viewport, &two_pass_occluders);
-        assert_eq!(two_pass.current_bounds(), rect(0.0, 392.0, 8.0, 8.0));
 
         // A dt=0 re-render after several frames must not snap a sub-epsilon residual on one axis
         // and thereby change the occluder resolution of the painted rectangle.
@@ -3446,5 +3682,142 @@ mod tests {
             panic!("expected rectangle animation after idle true->false toggle");
         };
         assert_eq!(frame.origin.x, px(300.0));
+    }
+
+    #[test]
+    fn device_rect_content_mask_within_matches_visible_device_pixels() {
+        for (scale, target, parent) in [
+            (
+                1.5_f32,
+                DeviceRect::from_geometry(
+                    CursorGeometry::from_bounds(rectangle(55.0, 1.0, 9.0, 24.0)),
+                    1.5,
+                ),
+                rectangle(63.25, 0.0, 100.0, 48.0),
+            ),
+            (
+                1.2,
+                DeviceRect::from_geometry(
+                    CursorGeometry::from_bounds(rectangle(52.5, 14.0, 8.0, 24.0)),
+                    1.2,
+                ),
+                rectangle(0.0, 0.0, 800.0, 600.0),
+            ),
+            (
+                1.75,
+                DeviceRect::from_geometry(
+                    CursorGeometry::from_bounds(rectangle(58.857143, 14.0, 8.0, 24.0)),
+                    1.75,
+                ),
+                rectangle(0.0, 0.0, 800.0, 600.0),
+            ),
+            (
+                1.75,
+                DeviceRect::from_geometry(
+                    CursorGeometry::from_bounds(rectangle(53.664465, 14.0, 8.0, 24.0)),
+                    1.75,
+                ),
+                rectangle(56.0, 14.0, 50.0, 24.0),
+            ),
+            // Right-edge flush with parent_end where `start + (end - start)` rounds down by 1 ULP
+            // or across a binade boundary; nudging `start` within `visible_start` recovers the exact mask.
+            (
+                1.5,
+                DeviceRect {
+                    left: 7.0,
+                    top: 0.0,
+                    right: 22.0,
+                    bottom: 36.0,
+                },
+                rectangle(0.0, 0.0, 14.000001, 100.0),
+            ),
+            (
+                1.25,
+                DeviceRect {
+                    left: 6.0,
+                    top: 0.0,
+                    right: 27.0,
+                    bottom: 30.0,
+                },
+                rectangle(0.0, 0.0, 20.8000011, 100.0),
+            ),
+            (
+                1.75,
+                DeviceRect {
+                    left: 8.0,
+                    top: 0.0,
+                    right: 23.0,
+                    bottom: 42.0,
+                },
+                rectangle(0.0, 0.0, 12.5714293, 100.0),
+            ),
+            (
+                1.0,
+                DeviceRect {
+                    left: -1.0,
+                    top: 0.0,
+                    right: 128.0,
+                    bottom: 24.0,
+                },
+                rectangle(-1.99999237, 0.0, 129.0, 100.0),
+            ),
+            // `start + deficit` crosses into pixel 0 (`-0.25 + 0.25 == 0.0`); bisecting inside
+            // pixel -1 still finds an exact logical mask covering [-1, 12582912).
+            (
+                3.0,
+                DeviceRect {
+                    left: -1.0,
+                    top: 0.0,
+                    right: 12_582_912.0,
+                    bottom: 50.0,
+                },
+                rectangle(-0.25, 0.0, 4_194_304.5, 100.0),
+            ),
+        ] {
+            let expected = target.intersect(DeviceRect::from_cover(parent, scale));
+            assert!(!expected.is_empty());
+            let DeviceContentMask::Clip(mask) = target.content_mask_within(parent, scale) else {
+                panic!("expected exact Clip content mask for scale={scale}");
+            };
+            let covered = DeviceRect::from_cover(mask.intersect(&parent), scale);
+            assert_eq!(covered, expected, "scale={scale}");
+        }
+
+        let rect = DeviceRect::from_edges(rectangle(55.0, 0.0, 9.0, 24.0), 1.5);
+        assert_eq!(
+            rect.content_mask_within(rectangle(57.0, 2.0, 4.0, 10.0), 1.5),
+            DeviceContentMask::Parent
+        );
+        assert_eq!(
+            rect.content_mask_within(rectangle(100.0, 0.0, 20.0, 24.0), 1.5),
+            DeviceContentMask::Empty
+        );
+        assert_eq!(
+            rect.content_mask_within(rectangle(0.0, 0.0, 100.0, 100.0), 0.0),
+            DeviceContentMask::Empty
+        );
+        assert_eq!(
+            rect.content_mask_within(rectangle(0.0, 0.0, 100.0, 100.0), f32::NAN),
+            DeviceContentMask::Empty
+        );
+        assert_eq!(
+            rect.content_mask_within(rectangle(f32::NAN, 0.0, 100.0, 100.0), 1.0),
+            DeviceContentMask::Empty
+        );
+        let nan_rect = DeviceRect {
+            left: f32::NAN,
+            top: 10.0,
+            right: 90.0,
+            bottom: 20.0,
+        };
+        assert!(nan_rect.intersect(rect).is_empty());
+        assert!(rect.intersect(nan_rect).is_empty());
+        assert_eq!(
+            nan_rect.content_mask_within(rectangle(0.0, 0.0, 100.0, 100.0), 1.0),
+            DeviceContentMask::Empty
+        );
+        // Zero device pixel at tiny scale must return immediately without walking subnormals.
+        assert_eq!(logical_at_or_above_device_pixel(0.0, 1e-6), 0.0);
+        assert_eq!(logical_at_or_below_device_pixel(0.0, 1e-6), 0.0);
     }
 }
