@@ -4,7 +4,7 @@ mod mouse;
 #[cfg(test)]
 pub(crate) use header::StickyHeader;
 pub use header::file_status_label_color;
-pub(crate) use header::{header_jump_data, render_buffer_header};
+pub(crate) use header::{STICKY_HEADER_SCRIM_OPAQUE_STOP, header_jump_data, render_buffer_header};
 
 use crate::{
     BUFFER_HEADER_PADDING, BlockId, ChunkRendererContext, ChunkReplacement, CodeActionSource,

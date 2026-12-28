@@ -648,7 +648,7 @@ pub(super) fn sticky_buffer_header_origin(
     origin
 }
 
-pub(super) const STICKY_HEADER_SCRIM_OPAQUE_STOP: f32 = 0.6;
+pub(crate) const STICKY_HEADER_SCRIM_OPAQUE_STOP: f32 = 0.6;
 
 pub(super) fn shows_buffer_header_background(cx: &App) -> bool {
     cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque

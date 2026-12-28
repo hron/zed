@@ -4345,21 +4345,26 @@ fn opaque_quad_bounds(quad: &gpui::Quad) -> Option<Bounds<gpui::ScaledPixels>> {
         return None;
     }
     let [start, end] = parsed.colors;
+    if start.percentage > end.percentage {
+        return None;
+    }
+    let start_percentage = start.percentage.clamp(0.0, 1.0);
+    let end_percentage = end.percentage.clamp(0.0, 1.0);
     let angle = parsed.gradient_angle_or_pattern_height.rem_euclid(360.0);
-    let solid_bounds = if angle == 0.0 && end.color.is_opaque() && end.percentage < 1.0 {
+    let solid_bounds = if angle == 0.0 && end.color.is_opaque() && end_percentage < 1.0 {
         Bounds::new(
             quad.bounds.origin,
             size(
                 quad.bounds.size.width,
-                quad.bounds.size.height * (1.0 - end.percentage),
+                quad.bounds.size.height * (1.0 - end_percentage),
             ),
         )
-    } else if angle == 180.0 && start.color.is_opaque() && start.percentage > 0.0 {
+    } else if angle == 180.0 && start.color.is_opaque() && start_percentage > 0.0 {
         Bounds::new(
             quad.bounds.origin,
             size(
                 quad.bounds.size.width,
-                quad.bounds.size.height * start.percentage,
+                quad.bounds.size.height * start_percentage,
             ),
         )
     } else {
@@ -4414,7 +4419,14 @@ fn assert_painted_cursor_visible(
         .map(|(index, quad)| (index, *quad))
         .next()
         .unwrap_or_else(|| {
-            panic!("{context}: expected visible painted cursor quad inside {text_area_device:?}")
+            let matching: Vec<_> = painted_quads
+                .iter()
+                .filter(|quad| quad.background.as_solid() == Some(cursor_color))
+                .map(|quad| (quad.bounds, quad.content_mask.bounds))
+                .collect();
+            panic!(
+                "{context}: expected visible painted cursor quad (expected_height={expected_height}) inside {text_area_device:?}; matching={matching:?}"
+            )
         });
     let visible_cursor = cursor_quad
         .bounds
@@ -4765,8 +4777,8 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
     }
 
     // 4. SplitEditorView (both rhs and lhs panes): sticky/inline SplitBufferHeadersElement
-    // headers, split-seam edges, 1.5x right-edge snapping, fractional unsnapped scroll across a
-    // header boundary, and non-adjacent excerpts of the same BufferId.
+    // headers, split-seam edges, 1.5x right-edge snapping, and bidirectional fractional unsnapped
+    // scroll across a header boundary.
     {
         update_test_editor_settings(cx, &|settings| {
             settings.scrollbar.get_or_insert_default().show = Some(settings::ShowScrollbar::Always);
@@ -4908,35 +4920,33 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                         )
                     });
 
-                let place_bar_at_device_x =
-                    |visual_cx: &mut gpui::VisualTestContext,
-                     editor: &Entity<Editor>,
-                     desired_left_dp: f32| {
-                        editor.update_in(visual_cx, |editor, window, cx| {
-                            editor.set_cursor_shape(CursorShape::Bar, cx);
-                            select_display_point(editor, 2, 80, window, cx);
-                            editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
-                            window.focus(&editor.focus_handle(cx), cx);
-                        });
-                        draw_editor_frame(visual_cx, None);
-                        editor.update_in(visual_cx, |editor, window, cx| {
-                            let position_map = editor.last_position_map.as_ref().unwrap();
-                            let column_x = position_map.line_layouts
-                                [(2 - position_map.visible_row_range.start.0) as usize]
-                                .x_for_index(80);
-                            let scroll_x = f32::from(
-                                (position_map.content_origin.x + column_x
-                                    - px(desired_left_dp / scale))
-                                .max(px(0.0)),
-                            ) / f32::from(position_map.em_layout_width);
-                            editor.set_scroll_position(
-                                gpui::point(scroll_x as f64, 0.0),
-                                window,
-                                cx,
-                            );
-                        });
-                        settle_cursor_animation(editor, visual_cx);
-                    };
+                let place_bar_at_device_x = |visual_cx: &mut gpui::VisualTestContext,
+                                             editor: &Entity<Editor>,
+                                             desired_left_dp: f32|
+                 -> f64 {
+                    editor.update_in(visual_cx, |editor, window, cx| {
+                        editor.set_cursor_shape(CursorShape::Bar, cx);
+                        select_display_point(editor, 2, 80, window, cx);
+                        editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
+                        window.focus(&editor.focus_handle(cx), cx);
+                    });
+                    draw_editor_frame(visual_cx, None);
+                    let scroll_x = editor.update_in(visual_cx, |editor, window, cx| {
+                        let position_map = editor.last_position_map.as_ref().unwrap();
+                        let column_x = position_map.line_layouts
+                            [(2 - position_map.visible_row_range.start.0) as usize]
+                            .x_for_index(80);
+                        let scroll_x = f32::from(
+                            (position_map.content_origin.x + column_x
+                                - px(desired_left_dp / window.scale_factor()))
+                            .max(px(0.0)),
+                        ) / f32::from(position_map.em_layout_width);
+                        editor.set_scroll_position(gpui::point(scroll_x as f64, 0.0), window, cx);
+                        scroll_x as f64
+                    });
+                    settle_cursor_animation(editor, visual_cx);
+                    scroll_x
+                };
 
                 // SplitSide::Right left seam & SplitSide::Left right seam at 1.5x.
                 rhs_editor.update_in(visual_cx, |editor, window, cx| {
@@ -5058,35 +5068,114 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                 }
                 assert!(saw_gliding_past_header_edge);
 
-                // Fractional unsnapped scroll straddling DisplayRow(4) within 0.5dp: snapped
-                // scroll rounds to 4.0 while SplitBufferHeadersElement paints row 4 inline.
-                let straddle_scroll_y =
-                    (4.0 * f64::from(line_height) - 0.3 / scale as f64) / f64::from(line_height);
-                rhs_editor.update_in(visual_cx, |editor, window, cx| {
-                    editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
-                    select_display_point(editor, 2, 4, window, cx);
-                });
-                settle_cursor_animation(&rhs_editor, visual_cx);
-                rhs_editor.update_in(visual_cx, |editor, window, cx| {
-                    editor.set_scroll_position(gpui::point(0.0, straddle_scroll_y), window, cx);
-                    select_display_point(editor, 6, 4, window, cx);
-                });
-                assert!(
-                    visual_cx
-                        .read(|cx| rhs_editor.read(cx).cursor_animations.has_active_animation()),
-                    "fractional straddle-scroll move should animate rather than snap"
-                );
-                let straddle_frame = assert_cursor_visible(
+                // Bidirectional fractional unsnapped scroll straddling DisplayRow(4) in the right
+                // padding strip (`x >= header_right_dp`), where only a real sticky header's
+                // full-width opaque scrim occludes `y = 0`:
+                // (a) 1.5x forward straddle (`raw < 4.0`, `snapped == 4.0`): SplitBufferHeadersElement
+                //     paints row 4 inline (no sticky scrim), so frame 0 stays at `y = 0dp`.
+                let right_strip_scroll_x =
+                    place_bar_at_device_x(visual_cx, &rhs_editor, header_right_dp + 1.0);
+                let settled_strip = assert_cursor_visible(
                     visual_cx,
                     &rhs_editor,
                     rhs_cursor_color,
-                    "split fractional scroll straddling header row",
+                    "split forward straddle right-strip setup",
                 );
-                let target_row_top_dp = 2.0 * f32::from(line_height) * scale;
+                assert!(settled_strip.left().0 >= header_right_dp);
+                let straddle_scroll_y =
+                    (4.0 * f64::from(line_height) - 0.3 / scale as f64) / f64::from(line_height);
+                rhs_editor.update_in(visual_cx, |editor, window, cx| {
+                    editor.set_scroll_position(
+                        gpui::point(right_strip_scroll_x, straddle_scroll_y),
+                        window,
+                        cx,
+                    );
+                    select_display_point(editor, 6, 80, window, cx);
+                });
                 assert!(
-                    straddle_frame.top().0 < target_row_top_dp - 1.0,
-                    "expected cursor at inline header exit strictly above row 6 ({target_row_top_dp}), got {:?}",
-                    straddle_frame.top()
+                    visual_cx.read(|cx| {
+                        rhs_editor.read(cx).cursor_animations.has_active_animation()
+                    })
+                );
+                let forward_straddle = assert_cursor_visible(
+                    visual_cx,
+                    &rhs_editor,
+                    rhs_cursor_color,
+                    "split forward fractional straddle right-strip",
+                );
+                assert!(
+                    forward_straddle.top().0 < 2.0,
+                    "forward straddle should not invent a sticky scrim at y=0, got {:?}",
+                    forward_straddle.top()
+                );
+
+                // (b) 1.2x reverse straddle (`raw == 4.0`, `4.0 * 20.5 * 1.2 = 98.4dp -> 98dp`,
+                //     `snapped < 4.0`): SplitBufferHeadersElement paints row 4 sticky WITH its
+                //     full-width opaque scrim, so frame 0 must exit past the scrim.
+                visual_cx.simulate_scale_factor_change(1.2);
+                let reverse_line_height = 20.5_f32;
+                let fixed_line_height = gpui::TextStyleRefinement {
+                    font_size: Some(px(15.0).into()),
+                    line_height: Some(gpui::DefiniteLength::Absolute(
+                        gpui::AbsoluteLength::Pixels(px(reverse_line_height)),
+                    )),
+                    ..Default::default()
+                };
+                for pane in [&rhs_editor, &lhs_editor] {
+                    pane.update_in(visual_cx, |editor, window, cx| {
+                        editor.set_text_style_refinement(fixed_line_height.clone());
+                        editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
+                    });
+                }
+                visual_cx.simulate_resize(size(px(1000.0), px(15.0 * reverse_line_height)));
+                draw_editor_frame(visual_cx, None);
+                let header_right_dp_1_2 = visual_cx.update(|window, cx| {
+                    let header_bg = cx.theme().colors().editor_subheader_background;
+                    window
+                        .painted_quads()
+                        .into_iter()
+                        .find(|quad| quad.background.as_solid() == Some(header_bg))
+                        .expect("expected 1.2x split buffer header card")
+                        .bounds
+                        .right()
+                        .0
+                });
+                let right_strip_scroll_x_1_2 =
+                    place_bar_at_device_x(visual_cx, &rhs_editor, header_right_dp_1_2 + 1.0);
+                let settled_strip_1_2 = assert_cursor_visible(
+                    visual_cx,
+                    &rhs_editor,
+                    rhs_cursor_color,
+                    "split reverse straddle right-strip setup",
+                );
+                assert!(settled_strip_1_2.left().0 >= header_right_dp_1_2);
+                rhs_editor.update_in(visual_cx, |editor, window, cx| {
+                    editor.set_scroll_position(
+                        gpui::point(right_strip_scroll_x_1_2, 4.0),
+                        window,
+                        cx,
+                    );
+                    select_display_point(editor, 6, 80, window, cx);
+                });
+                assert!(
+                    visual_cx.read(|cx| {
+                        rhs_editor.read(cx).cursor_animations.has_active_animation()
+                    })
+                );
+                let reverse_straddle = assert_cursor_visible(
+                    visual_cx,
+                    &rhs_editor,
+                    rhs_cursor_color,
+                    "split reverse fractional straddle right-strip",
+                );
+                let scrim_bottom_1_2 = (2.0 * reverse_line_height * 1.2_f32).round()
+                    * (1.0 - crate::element::STICKY_HEADER_SCRIM_OPAQUE_STOP);
+                let target_row_top_1_2 = 2.0 * reverse_line_height * 1.2_f32;
+                assert!(
+                    reverse_straddle.top().0 >= scrim_bottom_1_2 - 1.0
+                        && reverse_straddle.top().0 < target_row_top_1_2 - 1.0,
+                    "expected reverse straddle cursor at scrim exit [{scrim_bottom_1_2}, {target_row_top_1_2}), got {:?}",
+                    reverse_straddle.top()
                 );
             }
         }
@@ -5248,20 +5337,32 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
             "sticky right-strip below scrim frame 0",
         );
         assert!(first_frame.top().0 < sticky_bottom_dp);
+        settle_cursor_animation(&editor, &mut editor_cx);
 
+        // Settle row 2 while visible at scroll_y = 1.0, then scroll it offscreen above and move
+        // down to row 8 in one update so frame 0 enters from above the 0.8*lh solid scrim.
         editor_cx.update_editor(|editor, window, cx| {
-            editor.set_scroll_position(gpui::point(0.0, 3.5), window, cx);
+            editor.set_scroll_position(gpui::point(0.0, 1.0), window, cx);
             select_display_point(editor, 2, 101, window, cx);
         });
         settle_cursor_animation(&editor, &mut editor_cx);
-        editor_cx
-            .update_editor(|editor, window, cx| select_display_point(editor, 8, 101, window, cx));
+        editor_cx.update_editor(|editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0.0, 3.5), window, cx);
+            select_display_point(editor, 8, 101, window, cx);
+        });
         assert!(editor_cx.read(|cx| editor.read(cx).cursor_animations.has_active_animation()));
-        assert_cursor_visible(
+        let scrim_frame = assert_cursor_visible(
             &mut editor_cx,
             &editor,
             cursor_color,
             "sticky right-strip through opaque scrim frame 0",
+        );
+        let scrim_bottom_dp = (f32::from(line_height) * 2.0).round()
+            * (1.0 - crate::element::STICKY_HEADER_SCRIM_OPAQUE_STOP);
+        assert!(
+            scrim_frame.top().0 >= scrim_bottom_dp - 1.0 && scrim_frame.top().0 < sticky_bottom_dp,
+            "expected right-strip cursor to exit scrim [{scrim_bottom_dp}, {sticky_bottom_dp}), got {:?}",
+            scrim_frame.top()
         );
         enable_no_trail_cursor_animation(cx);
     }
@@ -5304,26 +5405,38 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         }
         assert!(saw_inside_header);
 
-        // Even with a translucent header card, the sticky header's opaque `editor_background`
-        // gradient scrim still occludes the top 0.8*lh.
+        // Settle row 2 while visible at scroll_y = 0.0, then scroll it offscreen above (3.0) and
+        // jump to row 8 in one update so frame 0 must exit the sticky header's opaque scrim even
+        // though `shows_buffer_header_background` is false.
         editor_cx.update_editor(|editor, window, cx| {
-            editor.set_scroll_position(gpui::point(0.0, 3.0), window, cx);
+            editor.set_scroll_position(gpui::point(0.0, 0.0), window, cx);
             select_display_point(editor, 2, 0, window, cx);
         });
         settle_cursor_animation(&editor, &mut editor_cx);
-        editor_cx
-            .update_editor(|editor, window, cx| select_display_point(editor, 8, 0, window, cx));
+        editor_cx.update_editor(|editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0.0, 3.0), window, cx);
+            select_display_point(editor, 8, 0, window, cx);
+        });
         assert!(editor_cx.read(|cx| editor.read(cx).cursor_animations.has_active_animation()));
         assert!(editor_cx.update(|window, _| {
             window.painted_quads().iter().any(|quad| {
                 quad.background.as_solid().is_none() && opaque_quad_bounds(quad).is_some()
             })
         }));
-        assert_cursor_visible(
+        let blurred_scrim_frame = assert_cursor_visible(
             &mut editor_cx,
             &editor,
             cursor_color,
             "blurred theme sticky scrim frame 0",
+        );
+        let scrim_bottom_dp = (f32::from(line_height) * 2.0).round()
+            * (1.0 - crate::element::STICKY_HEADER_SCRIM_OPAQUE_STOP);
+        let target_row_top_dp = 5.0 * f32::from(line_height);
+        assert!(
+            blurred_scrim_frame.top().0 >= scrim_bottom_dp - 1.0
+                && blurred_scrim_frame.top().0 < target_row_top_dp - 1.0,
+            "expected blurred-theme cursor at scrim exit [{scrim_bottom_dp}, {target_row_top_dp}), got {:?}",
+            blurred_scrim_frame.top()
         );
         cx.update(|cx| theme::GlobalTheme::update_theme(cx, previous_theme));
     }

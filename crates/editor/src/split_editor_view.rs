@@ -19,7 +19,10 @@ use crate::{
     DisplayRow, Editor, EditorSnapshot, EditorStyle, FILE_HEADER_HEIGHT,
     MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt,
     display_map::Block,
-    element::{EditorElement, SplitSide, header_jump_data, render_buffer_header},
+    element::{
+        EditorElement, STICKY_HEADER_SCRIM_OPAQUE_STOP, SplitSide, header_jump_data,
+        render_buffer_header,
+    },
     scroll::ScrollOffset,
     split::SplittableEditor,
 };
@@ -536,7 +539,7 @@ impl SplitBufferHeadersElement {
                     .bg(linear_gradient(
                         0.,
                         linear_color_stop(editor_bg_color.opacity(0.), 0.),
-                        linear_color_stop(editor_bg_color, 0.6),
+                        linear_color_stop(editor_bg_color, STICKY_HEADER_SCRIM_OPAQUE_STOP),
                     ))
                     .absolute()
                     .top_0(),

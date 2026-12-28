@@ -197,10 +197,6 @@ impl Occluders {
         Self { rects }
     }
 
-    fn is_empty(&self) -> bool {
-        self.rects.is_empty()
-    }
-
     fn covered_area(&self, rect: DeviceRect) -> f32 {
         let mut overlaps: SmallVec<[DeviceRect; 4]> = SmallVec::new();
         for &occluder in &self.rects {
@@ -519,67 +515,98 @@ impl Corner {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct AxisSpring {
-    current: f32,
-    target: f32,
-    spring: DampedSpringAnimation,
+    current: f64,
+    target: f64,
+    velocity: f64,
     animation_length: f32,
 }
 
 impl AxisSpring {
-    fn snap(&mut self, value: f32) {
+    fn snap(&mut self, value: f64) {
         self.current = value;
         self.target = value;
-        self.spring.reset();
+        self.velocity = 0.0;
         self.animation_length = 0.0;
     }
 
-    fn translate(&mut self, delta: f32) {
+    fn translate(&mut self, delta: f64) {
         self.current += delta;
         self.target += delta;
     }
 
-    fn set_current(&mut self, value: f32) {
+    fn set_current(&mut self, value: f64) {
         self.current = value;
-        self.spring.position = self.target - value;
-        self.spring.velocity = 0.0;
+        self.velocity = 0.0;
     }
 
-    fn sync_target(&mut self, target: f32) {
+    fn sync_target(&mut self, target: f64) {
         if self.target == target {
             return;
         }
-        if self.spring.position == 0.0 && self.spring.velocity == 0.0 {
+        if self.current == self.target && self.velocity == 0.0 {
             self.current = target;
             self.target = target;
         } else {
             self.target = target;
-            self.spring.position = target - self.current;
         }
     }
 
-    fn retarget(&mut self, target: f32, animation_length: f32, reset_velocity: bool) {
+    fn retarget(&mut self, target: f64, animation_length: f32, reset_velocity: bool) {
         self.animation_length = animation_length;
         if reset_velocity {
-            self.spring.reset();
+            self.velocity = 0.0;
         }
         self.target = target;
-        self.spring.position = target - self.current;
     }
 
     fn update(&mut self, elapsed_seconds: f32) -> bool {
-        self.spring.update(elapsed_seconds, self.animation_length);
-        self.current = self.target - self.spring.position;
+        let position = self.target - self.current;
+        if !elapsed_seconds.is_finite()
+            || elapsed_seconds < 0.0
+            || !self.animation_length.is_finite()
+            || self.animation_length <= elapsed_seconds
+            || position.abs() < SPRING_RESET_EPSILON as f64
+        {
+            self.current = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+
+        if elapsed_seconds == 0.0 {
+            return position.abs() >= SPRING_ACTIVE_EPSILON as f64;
+        }
+
+        let elapsed = elapsed_seconds as f64;
+        let angular_frequency = 4.0 / self.animation_length as f64;
+        let combined_velocity = position * angular_frequency + self.velocity;
+        let decay = (-angular_frequency * elapsed).exp();
+        let next_position = (position + combined_velocity * elapsed) * decay;
+        let next_velocity = decay
+            * (-position * angular_frequency - combined_velocity * elapsed * angular_frequency
+                + combined_velocity);
+
+        if !next_position.is_finite()
+            || !next_velocity.is_finite()
+            || next_position.abs() < SPRING_RESET_EPSILON as f64
+        {
+            self.current = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+
+        self.current = self.target - next_position;
+        self.velocity = next_velocity;
         self.is_active()
     }
 
     fn is_active(self) -> bool {
-        self.spring.position.abs() > CORNER_ACTIVE_DISTANCE
+        (self.target - self.current).abs() > CORNER_ACTIVE_DISTANCE as f64
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct RectangleAnimation {
     center_x: AxisSpring,
     center_y: AxisSpring,
@@ -588,26 +615,40 @@ struct RectangleAnimation {
 }
 
 impl RectangleAnimation {
-    fn current_geometry(self) -> CursorGeometry {
+    fn center_f64(geometry: CursorGeometry) -> (f64, f64) {
+        (
+            geometry.origin.x as f64 + geometry.width as f64 * 0.5,
+            geometry.origin.y as f64 + geometry.height as f64 * 0.5,
+        )
+    }
+
+    fn geometry_from_f64(center_x: f64, center_y: f64, width: f64, height: f64) -> CursorGeometry {
         CursorGeometry {
             origin: AnimationPoint {
-                x: self.center_x.current - self.width.current / 2.0,
-                y: self.center_y.current - self.height.current / 2.0,
+                x: (center_x - width * 0.5) as f32,
+                y: (center_y - height * 0.5) as f32,
             },
-            width: self.width.current,
-            height: self.height.current,
+            width: width as f32,
+            height: height as f32,
         }
     }
 
+    fn current_geometry(self) -> CursorGeometry {
+        Self::geometry_from_f64(
+            self.center_x.current,
+            self.center_y.current,
+            self.width.current,
+            self.height.current,
+        )
+    }
+
     fn target_geometry(self) -> CursorGeometry {
-        CursorGeometry {
-            origin: AnimationPoint {
-                x: self.center_x.target - self.width.target / 2.0,
-                y: self.center_y.target - self.height.target / 2.0,
-            },
-            width: self.width.target,
-            height: self.height.target,
-        }
+        Self::geometry_from_f64(
+            self.center_x.target,
+            self.center_y.target,
+            self.width.target,
+            self.height.target,
+        )
     }
 
     fn current_bounds(self) -> Bounds<Pixels> {
@@ -619,27 +660,27 @@ impl RectangleAnimation {
     }
 
     fn snap(&mut self, geometry: CursorGeometry) {
-        let center = geometry.center();
-        self.center_x.snap(center.x);
-        self.center_y.snap(center.y);
-        self.width.snap(geometry.width);
-        self.height.snap(geometry.height);
+        let (center_x, center_y) = Self::center_f64(geometry);
+        self.center_x.snap(center_x);
+        self.center_y.snap(center_y);
+        self.width.snap(geometry.width as f64);
+        self.height.snap(geometry.height as f64);
     }
 
     fn translate(&mut self, delta: AnimationPoint) {
-        self.center_x.translate(delta.x);
-        self.center_y.translate(delta.y);
+        self.center_x.translate(delta.x as f64);
+        self.center_y.translate(delta.y as f64);
     }
 
     fn retarget(&mut self, geometry: CursorGeometry) {
-        let target_center = geometry.center();
-        let x_changed = !nearly_equal(target_center.x, self.center_x.target);
-        let y_changed = !nearly_equal(target_center.y, self.center_y.target);
-        let width_changed = !nearly_equal(geometry.width, self.width.target);
-        let height_changed = !nearly_equal(geometry.height, self.height.target);
+        let (target_center_x, target_center_y) = Self::center_f64(geometry);
+        let x_changed = !nearly_equal(target_center_x as f32, self.center_x.target as f32);
+        let y_changed = !nearly_equal(target_center_y as f32, self.center_y.target as f32);
+        let width_changed = !nearly_equal(geometry.width, self.width.target as f32);
+        let height_changed = !nearly_equal(geometry.height, self.height.target as f32);
 
-        let horizontal_jump =
-            (target_center.x - self.center_x.target) / geometry.width.max(f32::EPSILON);
+        let horizontal_jump = (target_center_x as f32 - self.center_x.target as f32)
+            / geometry.width.max(f32::EPSILON);
         let is_short_horizontal_move =
             !y_changed && !height_changed && horizontal_jump.abs() <= SHORT_MOVE_THRESHOLD;
         let move_duration = if is_short_horizontal_move {
@@ -651,25 +692,27 @@ impl RectangleAnimation {
         let reset_position_velocity = move_duration > ANIMATION_RESET_THRESHOLD_SECONDS;
         if x_changed {
             self.center_x
-                .retarget(target_center.x, move_duration, reset_position_velocity);
+                .retarget(target_center_x, move_duration, reset_position_velocity);
         } else {
-            self.center_x.sync_target(target_center.x);
+            self.center_x.sync_target(target_center_x);
         }
         if y_changed {
             self.center_y
-                .retarget(target_center.y, move_duration, reset_position_velocity);
+                .retarget(target_center_y, move_duration, reset_position_velocity);
         } else {
-            self.center_y.sync_target(target_center.y);
+            self.center_y.sync_target(target_center_y);
         }
         if width_changed {
-            self.width.retarget(geometry.width, move_duration, true);
+            self.width
+                .retarget(geometry.width as f64, move_duration, true);
         } else {
-            self.width.sync_target(geometry.width);
+            self.width.sync_target(geometry.width as f64);
         }
         if height_changed {
-            self.height.retarget(geometry.height, move_duration, true);
+            self.height
+                .retarget(geometry.height as f64, move_duration, true);
         } else {
-            self.height.sync_target(geometry.height);
+            self.height.sync_target(geometry.height as f64);
         }
     }
 
@@ -691,41 +734,35 @@ impl RectangleAnimation {
     fn constrain(&mut self, viewport: CursorViewport, occluders: &Occluders) {
         let scale_factor = viewport.scale_factor;
         let visible_device = DeviceRect::from_edges(viewport.visible_bounds, scale_factor);
-        constrain_axis_to_viewport(
-            &mut self.center_x,
-            &mut self.width,
-            visible_device.left,
-            visible_device.right,
-            scale_factor,
-        );
-        constrain_axis_to_viewport(
-            &mut self.center_y,
-            &mut self.height,
-            visible_device.top,
-            visible_device.bottom,
-            scale_factor,
-        );
-        self.constrain_to_occluders(visible_device, occluders, scale_factor);
-    }
-
-    fn constrain_to_occluders(
-        &mut self,
-        visible_device: DeviceRect,
-        occluders: &Occluders,
-        scale_factor: f32,
-    ) {
-        let size_animating =
-            self.width.target != self.width.current || self.height.target != self.height.current;
-        if (occluders.is_empty() && !size_animating) || visible_device.is_empty() {
+        if visible_device.is_empty() {
             return;
         }
 
         let target_device = DeviceRect::from_geometry(self.target_geometry(), scale_factor);
         let (target_visible, target_exposed) =
             occluders.exposed_area(target_device, visible_device);
-        if target_visible.is_empty() || target_exposed <= 0.0 {
+        if target_visible.is_empty() {
             return;
         }
+
+        if target_exposed <= 0.0 {
+            constrain_axis_to_viewport(
+                &mut self.center_x,
+                &mut self.width,
+                visible_device.left,
+                visible_device.right,
+                scale_factor,
+            );
+            constrain_axis_to_viewport(
+                &mut self.center_y,
+                &mut self.height,
+                visible_device.top,
+                visible_device.bottom,
+                scale_factor,
+            );
+            return;
+        }
+
         let require_half_of_full =
             target_visible == target_device && target_exposed * 2.0 >= target_device.area();
         let require_half_of_visible =
@@ -746,6 +783,48 @@ impl RectangleAnimation {
             }
         };
 
+        // Checking the unified visibility predicate before viewport clamping prevents viewport
+        // clamps from pulling an already-visible cursor back behind an occluder, making
+        // `constrain` strictly idempotent on repeated calls.
+        if is_satisfied(self.current_geometry()) {
+            return;
+        }
+
+        constrain_axis_to_viewport(
+            &mut self.center_x,
+            &mut self.width,
+            visible_device.left,
+            visible_device.right,
+            scale_factor,
+        );
+        constrain_axis_to_viewport(
+            &mut self.center_y,
+            &mut self.height,
+            visible_device.top,
+            visible_device.bottom,
+            scale_factor,
+        );
+        self.constrain_to_occluders(
+            visible_device,
+            target_visible,
+            occluders,
+            scale_factor,
+            require_half_of_full,
+            is_satisfied,
+        );
+    }
+
+    fn constrain_to_occluders(
+        &mut self,
+        visible_device: DeviceRect,
+        target_visible: DeviceRect,
+        occluders: &Occluders,
+        scale_factor: f32,
+        require_half_of_full: bool,
+        is_satisfied: impl Fn(CursorGeometry) -> bool,
+    ) {
+        let scale = scale_factor as f64;
+
         let max_iterations = occluders.rects.len() + 2;
         for _ in 0..=max_iterations {
             let current_geometry = self.current_geometry();
@@ -761,8 +840,8 @@ impl RectangleAnimation {
             // Evaluate every intersecting occluder along both axes so overlapping or stacked
             // occluders can't hide a cleaner exit. Rank by immediate satisfaction, then full-clear
             // tier, then lower hidden ratio (when not yet satisfied), then shorter center travel.
-            let mut best_center_move: Option<(bool, f32)> = None;
-            let mut best_score: Option<(bool, bool, f32, f32)> = None;
+            let mut best_center_move: Option<(bool, f64)> = None;
+            let mut best_score: Option<(bool, bool, f32, f64)> = None;
             for &occluder in &occluders.rects {
                 if occluder.intersect(current_visible).is_empty() {
                     continue;
@@ -806,9 +885,9 @@ impl RectangleAnimation {
                         target_end <= edge
                     };
                     let new_center = if moving_forward {
-                        (edge / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
+                        (edge as f64 / scale + current_size * 0.5).clamp(axis.current, axis.target)
                     } else {
-                        ((edge - current_size_device) / scale_factor + current_size / 2.0)
+                        ((edge - current_size_device) as f64 / scale + current_size * 0.5)
                             .clamp(axis.target, axis.current)
                     };
                     if new_center == axis.current {
@@ -875,29 +954,19 @@ impl RectangleAnimation {
             return;
         }
 
-        let geometry_with_size =
-            |center_x: f32, center_y: f32, width: f32, height: f32| CursorGeometry {
-                origin: AnimationPoint {
-                    x: center_x - width / 2.0,
-                    y: center_y - height / 2.0,
-                },
-                width,
-                height,
-            };
-
         let size_candidate = |is_height: bool| {
             let (axis, fixed_size) = if is_height {
                 (self.height, self.width.current)
             } else {
                 (self.width, self.height.current)
             };
-            let make = |value: f32| {
+            let make = |value: f64| {
                 let (width, height) = if is_height {
                     (fixed_size, value)
                 } else {
                     (value, fixed_size)
                 };
-                geometry_with_size(self.center_x.current, self.center_y.current, width, height)
+                Self::geometry_from_f64(self.center_x.current, self.center_y.current, width, height)
             };
             (axis.target != axis.current && is_satisfied(make(axis.target))).then(|| {
                 minimal_monotonic_value(axis.current, axis.target, |value| {
@@ -940,18 +1009,18 @@ impl RectangleAnimation {
             if center.target == center.current && size.target == size.current {
                 return None;
             }
-            let make = |fraction: f32| {
+            let make = |fraction: f64| {
                 let next_center = lerp_endpoint(center.current, center.target, fraction);
                 let next_size = lerp_endpoint(size.current, size.target, fraction);
                 if vertical {
-                    geometry_with_size(
+                    Self::geometry_from_f64(
                         self.center_x.current,
                         next_center,
                         self.width.current,
                         next_size,
                     )
                 } else {
-                    geometry_with_size(
+                    Self::geometry_from_f64(
                         next_center,
                         self.center_y.current,
                         next_size,
@@ -991,7 +1060,7 @@ impl RectangleAnimation {
         // Coordinated monotonic fallback along (center_x, center_y, width, height) -> target.
         // Guaranteed to satisfy visibility because fraction == 1.0 equals target.
         let fraction = minimal_monotonic_value(0.0, 1.0, |fraction| {
-            is_satisfied(geometry_with_size(
+            is_satisfied(Self::geometry_from_f64(
                 lerp_endpoint(self.center_x.current, self.center_x.target, fraction),
                 lerp_endpoint(self.center_y.current, self.center_y.target, fraction),
                 lerp_endpoint(self.width.current, self.width.target, fraction),
@@ -1012,7 +1081,7 @@ impl RectangleAnimation {
     }
 }
 
-fn lerp_endpoint(current: f32, target: f32, fraction: f32) -> f32 {
+fn lerp_endpoint(current: f64, target: f64, fraction: f64) -> f64 {
     if fraction == 1.0 {
         target
     } else {
@@ -1022,9 +1091,9 @@ fn lerp_endpoint(current: f32, target: f32, fraction: f32) -> f32 {
 
 /// Binary-searches `[current, target]` for a value satisfying `satisfies` (assuming
 /// `satisfies(target)` is `true`), finding the closest one when `satisfies` is monotone.
-fn minimal_monotonic_value(current: f32, target: f32, satisfies: impl Fn(f32) -> bool) -> f32 {
-    let mut low = 0.0_f32;
-    let mut high = 1.0_f32;
+fn minimal_monotonic_value(current: f64, target: f64, satisfies: impl Fn(f64) -> bool) -> f64 {
+    let mut low = 0.0_f64;
+    let mut high = 1.0_f64;
     for _ in 0..16 {
         let mid = (low + high) * 0.5;
         if satisfies(lerp_endpoint(current, target, mid)) {
@@ -1048,16 +1117,17 @@ fn constrain_axis_to_viewport(
     }
 
     let target_size = size_axis.target;
-    let target_origin = snap_device_pixel(axis.target - target_size / 2.0, scale_factor);
-    let target_size_device = snap_device_pixel(target_size, scale_factor).max(1.0);
+    let target_origin = snap_device_pixel((axis.target - target_size * 0.5) as f32, scale_factor);
+    let target_size_device = snap_device_pixel(target_size as f32, scale_factor).max(1.0);
     let target_end = target_origin + target_size_device;
     if target_end <= visible_min || target_origin >= visible_max {
         return;
     }
 
     let current_size = size_axis.current;
-    let current_origin = snap_device_pixel(axis.current - current_size / 2.0, scale_factor);
-    let current_size_device = snap_device_pixel(current_size, scale_factor).max(1.0);
+    let current_origin =
+        snap_device_pixel((axis.current - current_size * 0.5) as f32, scale_factor);
+    let current_size_device = snap_device_pixel(current_size as f32, scale_factor).max(1.0);
 
     let mut min_origin = if target_origin >= visible_min {
         visible_min
@@ -1088,13 +1158,13 @@ fn constrain_axis_to_viewport(
         return;
     }
 
-    let is_visible = |center: f32, size: f32| {
-        let origin = snap_device_pixel(center - size / 2.0, scale_factor);
-        let size_device = snap_device_pixel(size, scale_factor).max(1.0);
+    let is_visible = |center: f64, size: f64| {
+        let origin = snap_device_pixel((center - size * 0.5) as f32, scale_factor);
+        let size_device = snap_device_pixel(size as f32, scale_factor).max(1.0);
         origin + size_device > visible_min && origin < visible_max
     };
 
-    let desired_center = clamped_origin / scale_factor + current_size / 2.0;
+    let desired_center = clamped_origin as f64 / scale_factor as f64 + current_size * 0.5;
     let monotonic_center =
         desired_center.clamp(axis.current.min(axis.target), axis.current.max(axis.target));
     if is_visible(monotonic_center, current_size) {
@@ -2513,7 +2583,7 @@ mod tests {
         }
         assert!(saw_tick && previous_x > first_frame.origin.x && !harness.state.active);
 
-        // Sub-epsilon shifts stay synced on idle & active axes; settling clears stale short duration.
+        // Sub-epsilon shifts stay synced on idle and active axes without disturbing velocity.
         let mut sync_harness =
             NoTrailHarness::simple((800.0, 600.0), 1.0, bounds_with_width(10.0, 0.0, 8.0));
         for step in 1..=3_u32 {
@@ -2529,12 +2599,12 @@ mod tests {
         active_spring.snap(0.0);
         active_spring.retarget(100.0, ANIMATION_LENGTH_SECONDS, true);
         active_spring.update(0.016);
-        let velocity_before = active_spring.spring.velocity;
+        let velocity_before = active_spring.velocity;
         active_spring.sync_target(100.004);
         assert_eq!(
             (
                 active_spring.target,
-                active_spring.spring.velocity,
+                active_spring.velocity,
                 active_spring.animation_length
             ),
             (100.004, velocity_before, ANIMATION_LENGTH_SECONDS)
@@ -2810,9 +2880,9 @@ mod tests {
 
         // Oversized cursor shrinking into a narrow pane maximizes viewport coverage and uses
         // single-axis (center_x, width) fallback without snapping the unoccluded vertical axis.
-        for (pane_width, target_x, label) in [
-            (24.0_f32, 8.0_f32, "oversized cursor 24px pane"),
-            (10.0, 1.0, "oversized cursor 10px pane"),
+        for (pane_width, target_x, expect_unshrunk, label) in [
+            (24.0_f32, 8.0_f32, true, "oversized cursor 24px pane"),
+            (10.0, 1.0, false, "oversized cursor 10px pane"),
         ] {
             let mut oversized =
                 NoTrailHarness::simple((pane_width, 600.0), 1.0, rectangle(-40.0, 0.0, 32.0, 23.0));
@@ -2820,23 +2890,41 @@ mod tests {
                 .jump(1, 1, rectangle(target_x, 400.0, 8.0, 23.0), 0)
                 .unwrap();
             assert_eq!(first.origin.y, px(0.0), "{label}: Y should not snap");
+            if expect_unshrunk {
+                assert_eq!(first.size.width, px(32.0));
+                assert_eq!(first.origin.x, px(-8.0));
+            }
             oversized.assert_not_covered(first, &format!("{label} frame 0"));
             oversized.assert_animates_uncovered(16, label);
         }
 
-        // 1-ULP step (< f32::EPSILON) across a 1.75x half-pixel viewport edge snaps X cleanly.
-        let half = -1.5_f32 / 1.75;
-        let mut ulp_viewport = NoTrailHarness::simple(
-            (400.0, 600.0),
-            1.75,
-            rectangle(half.next_down(), 0.0, 1.0, 23.0),
-        );
-        let first = ulp_viewport
-            .jump(1, 1, rectangle(half, 200.0, 1.0, 23.0), 0)
+        // Exact f64 center round-trip preserves half-pixel ties at 1.5x (0 occluders).
+        let mut round_trip_viewport =
+            NoTrailHarness::simple((16.0, 300.0), 1.5, rectangle(-10.0, 0.0, 2.0, 23.0));
+        let first = round_trip_viewport
+            .jump(1, 1, rectangle(23.5_f32 / 1.5, 100.0, 2.0, 23.0), 0)
             .unwrap();
-        assert_eq!(first.origin.y, px(0.0));
-        ulp_viewport.assert_not_covered(first, "1-ULP viewport frame 0");
-        ulp_viewport.assert_animates_uncovered(16, "1-ULP viewport");
+        round_trip_viewport.assert_not_covered(first, "1.5x round-trip frame 0");
+        round_trip_viewport.assert_animates_uncovered(16, "1.5x round-trip");
+
+        // 1-ULP step (< f32::EPSILON) on an active axis across a 1.75x half-pixel viewport edge.
+        let half = -1.5_f32 / 1.75;
+        let viewport_1_75 =
+            NoTrailHarness::simple((400.0, 600.0), 1.75, rectangle(0.0, 0.0, 1.0, 23.0)).viewport;
+        let mut ulp_rect = RectangleAnimation::default();
+        ulp_rect.snap(CursorGeometry::from_bounds(rectangle(
+            half.next_down(),
+            0.0,
+            1.0,
+            23.0,
+        )));
+        ulp_rect.retarget(CursorGeometry::from_bounds(rectangle(
+            half, 200.0, 1.0, 23.0,
+        )));
+        ulp_rect.center_x.current = half.next_down() as f64 + 0.5;
+        ulp_rect.constrain(viewport_1_75, &Occluders::default());
+        assert_eq!(ulp_rect.current_geometry().origin.x, half);
+        assert_eq!(ulp_rect.current_geometry().origin.y, 0.0);
 
         // Relaxing dynamic edge insets (minimap/scrollbars) does not snap an active animation.
         for (start, target, inset_bounds, full_bounds) in [
@@ -2959,17 +3047,73 @@ mod tests {
             "sub-pixel starting width",
         );
 
-        // 1-ULP step (< f32::EPSILON) across an occluder half-pixel boundary exits X without moving Y.
-        let mut ulp_occluder =
-            NoTrailHarness::simple((400.0, 300.0), 1.0, rect(-0.5, 0.0, 1.0, 23.0))
-                .with_visible((-10.0, 0.0, 410.0, 300.0))
-                .with_occluders(&[(0.0, 0.0, 400.0, 40.0)]);
-        let first = ulp_occluder
-            .jump(1, 1, rect((-0.5_f32).next_down(), 100.0, 1.0, 23.0), 0)
-            .unwrap();
-        assert_eq!(first.origin.y, px(0.0));
-        ulp_occluder.assert_not_covered(first, "1-ULP occluder frame 0");
-        ulp_occluder.assert_animates_uncovered(16, "1-ULP occluder");
+        // Exact f64 center round-trip preserves 1.0x half-pixel tie at occluder edge (8.4px block at 12.5).
+        NoTrailHarness::simple((450.0, 300.0), 1.0, rect(100.0, 0.0, 8.4, 23.0))
+            .with_occluders(&[(13.0, 0.0, 400.0, 300.0)])
+            .check_trajectory(
+                rect(12.5, 100.0, 8.4, 23.0),
+                16,
+                "1.0x f64 round-trip occluder",
+            );
+
+        // 1-ULP step (< f32::EPSILON) on an active axis exits occluder horizontally without moving Y.
+        let ulp_harness = NoTrailHarness::simple((400.0, 300.0), 1.0, rect(-0.5, 0.0, 1.0, 23.0))
+            .with_visible((-10.0, 0.0, 410.0, 300.0))
+            .with_occluders(&[(0.0, 0.0, 400.0, 40.0)]);
+        let ulp_occluders = Occluders::new(
+            ulp_harness.viewport.visible_bounds,
+            &ulp_harness.occluders,
+            1.0,
+        );
+        let mut ulp_rect = RectangleAnimation::default();
+        ulp_rect.snap(CursorGeometry::from_bounds(rect(-0.5, 0.0, 1.0, 23.0)));
+        ulp_rect.retarget(CursorGeometry::from_bounds(rect(
+            (-0.5_f32).next_down(),
+            100.0,
+            1.0,
+            23.0,
+        )));
+        ulp_rect.center_x.current = 0.0;
+        ulp_rect.constrain(ulp_harness.viewport, &ulp_occluders);
+        assert_eq!(ulp_rect.current_geometry().origin.x, (-0.5_f32).next_down());
+        assert_eq!(ulp_rect.current_geometry().origin.y, 0.0);
+
+        // Strict idempotency of constrain() across dt=0 re-entry: neither partially-clipped target +
+        // occluder nor oversized cursor + occluder may ratchet position, size, or velocity.
+        for (viewport_size, occluder, start, target, label) in [
+            (
+                (800.0, 600.0),
+                (100.0, 500.0, 700.0, 96.0),
+                rect(104.0, 592.0, 2.0, 24.0),
+                rect(95.0, 590.0, 20.0, 12.0),
+                "clipped target + occluder idempotency",
+            ),
+            (
+                (16.0, 600.0),
+                (0.0, 0.0, 9.0, 600.0),
+                rect(20.0, -10.0, 32.0, 23.0),
+                rect(9.0, -10.0, 6.0, 23.0),
+                "oversized cursor + occluder idempotency",
+            ),
+        ] {
+            let mut harness =
+                NoTrailHarness::simple(viewport_size, 1.0, start).with_occluders(&[occluder]);
+            let first = harness.jump(1, 1, target, 0).expect("should animate");
+            harness.assert_not_covered(first, &format!("{label} frame 0"));
+            let AnimationMode::Rectangle(after_first) = harness.state.mode else {
+                panic!("expected rectangle mode");
+            };
+            let second = harness.tick(0).expect("should remain active at dt=0");
+            let AnimationMode::Rectangle(after_second) = harness.state.mode else {
+                panic!("expected rectangle mode");
+            };
+            assert_eq!(second, first, "{label}: frame changed on dt=0 re-entry");
+            assert_eq!(
+                after_second, after_first,
+                "{label}: internal animation state ratcheted on dt=0 re-entry"
+            );
+            harness.assert_animates_uncovered(16, label);
+        }
 
         // Diagonal move across a partial-width occluder exits horizontally without snapping Y.
         for (target_y, max_intermediate_y) in [(150.0_f32, 149.0_f32), (185.0, 180.0)] {
@@ -3004,7 +3148,14 @@ mod tests {
             .check_exit(
                 rect(50.0, 100.0, 8.0, 23.0),
                 (50.0, 0.0),
-                "union_area disjoint vertical spans",
+                "union_area disjoint spans <= 50%",
+            );
+        NoTrailHarness::simple((400.0, 300.0), 1.0, rect(50.0, 0.0, 8.0, 23.0))
+            .with_occluders(&[(0.0, 0.0, 400.0, 6.0), (0.0, 17.0, 400.0, 6.0)])
+            .check_exit(
+                rect(50.0, 100.0, 8.0, 23.0),
+                (50.0, 6.0),
+                "union_area disjoint spans > 50%",
             );
         NoTrailHarness::simple((400.0, 350.0), 1.0, rect(110.0, 150.0, 8.0, 23.0))
             .with_occluders(&[(100.0, 100.0, 50.0, 100.0), (100.0, 200.0, 90.0, 100.0)])
