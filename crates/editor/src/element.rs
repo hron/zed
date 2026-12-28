@@ -3711,7 +3711,7 @@ impl EditorElement {
         latest_selection_anchors: &HashMap<BufferId, Anchor>,
         is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         sticky_header_excerpt_id: Option<BufferId>,
-        sticky_header_occlusion: Option<StickyHeaderOcclusion<'_>>,
+        sticky_header_occlusion_id: Option<BufferId>,
         indent_guides: &Option<Vec<IndentGuideLayout>>,
         collect_animation_constraints: bool,
         window: &mut Window,
@@ -3776,7 +3776,7 @@ impl EditorElement {
                     overlaps_gutter: true,
                     is_buffer_header: block.is_buffer_header(),
                     occlusion: if collect_animation_constraints {
-                        Self::block_occlusion(block, element_size, sticky_header_occlusion, cx)
+                        Self::block_occlusion(block, element_size, sticky_header_occlusion_id, cx)
                     } else {
                         BlockOcclusion::None
                     },
@@ -3848,7 +3848,7 @@ impl EditorElement {
                     overlaps_gutter: !block.place_near() && style != BlockStyle::Spacer,
                     is_buffer_header: block.is_buffer_header(),
                     occlusion: if collect_animation_constraints && style != BlockStyle::Spacer {
-                        Self::block_occlusion(block, element_size, sticky_header_occlusion, cx)
+                        Self::block_occlusion(block, element_size, sticky_header_occlusion_id, cx)
                     } else {
                         BlockOcclusion::None
                     },
@@ -4916,12 +4916,12 @@ impl EditorElement {
     fn block_occlusion(
         block: &Block,
         element_size: Size<Pixels>,
-        sticky_header: Option<StickyHeaderOcclusion<'_>>,
+        sticky_header_excerpt_id: Option<BufferId>,
         cx: &App,
     ) -> BlockOcclusion {
         match block {
             Block::BufferHeader { excerpt, .. }
-                if !sticky_header.is_some_and(|sticky| sticky.hides_inline_header(excerpt))
+                if sticky_header_excerpt_id != Some(excerpt.buffer_id())
                     && header::shows_buffer_header_background(cx) =>
             {
                 BlockOcclusion::BufferHeader(element_size)
@@ -9569,20 +9569,15 @@ impl Element for EditorElement {
                         && editor_read.leader_id.is_none()
                         && cursor_shape_supports_cursor_animation(editor_read.cursor_shape);
                     let raw_scroll_position = snapshot.scroll_position();
-                    // SplitBufferHeadersElement computes its sticky header from unsnapped scroll
-                    // and matches inline headers by exact ExcerptBoundaryInfo, whereas single-pane
-                    // EditorElement uses snapped scroll and matches by BufferId.
-                    let split_sticky_header_excerpt = (collect_animation_constraints
-                        && self.split_side.is_some()
-                        && snapshot.buffer_snapshot().show_headers())
-                    .then(|| snapshot.sticky_header_excerpt(raw_scroll_position.y))
-                    .flatten();
-                    let sticky_header_occlusion = if self.split_side.is_some() {
-                        split_sticky_header_excerpt
-                            .as_ref()
-                            .map(|top| StickyHeaderOcclusion::ByExcerpt(top.excerpt))
+                    // SplitBufferHeadersElement computes its sticky header from unsnapped scroll,
+                    // whereas single-pane EditorElement uses snapped scroll.
+                    let sticky_header_occlusion_id = if self.split_side.is_some() {
+                        (collect_animation_constraints && snapshot.buffer_snapshot().show_headers())
+                            .then(|| snapshot.sticky_header_excerpt(raw_scroll_position.y))
+                            .flatten()
+                            .map(|top| top.excerpt.buffer_id())
                     } else {
-                        sticky_header_excerpt_id.map(StickyHeaderOcclusion::ByBufferId)
+                        sticky_header_excerpt_id
                     };
                     let blocks = (!is_minimap)
                         .then(|| {
@@ -9604,7 +9599,7 @@ impl Element for EditorElement {
                                     &latest_selection_anchors,
                                     is_row_soft_wrapped,
                                     sticky_header_excerpt_id,
-                                    sticky_header_occlusion,
+                                    sticky_header_occlusion_id,
                                     &indent_guides,
                                     collect_animation_constraints,
                                     window,
@@ -10277,13 +10272,11 @@ impl Element for EditorElement {
                             top = top.max(bounds.origin.y + last.offset + line_height);
                         }
                         let has_painted_sticky_buffer_header = if self.split_side.is_some() {
-                            split_sticky_header_excerpt.is_some()
+                            sticky_header_occlusion_id.is_some()
                         } else {
                             sticky_buffer_header.is_some()
                         };
-                        if has_painted_sticky_buffer_header
-                            && header::shows_buffer_header_background(cx)
-                        {
+                        if has_painted_sticky_buffer_header {
                             let header_scroll_position = if self.split_side.is_some() {
                                 raw_scroll_position
                             } else {
@@ -10295,22 +10288,32 @@ impl Element for EditorElement {
                                 line_height,
                                 &blocks,
                             );
-                            let card_bounds = header::buffer_header_card_bounds(
-                                origin,
-                                hitbox.bounds.size.width,
-                                right_margin,
-                                false,
-                                line_height,
-                                self.split_side,
-                                window,
-                            );
-                            if !card_bounds.is_empty() {
-                                // Include the solid top scrim above the card while preserving
-                                // exact horizontal bounds so cursors outside the card aren't clamped.
-                                raw_animation_occluders.push(Bounds::from_corners(
-                                    point(card_bounds.left(), window.pixel_snap(origin.y)),
-                                    card_bounds.bottom_right(),
-                                ));
+                            if cx.theme().colors().editor_background.is_opaque() {
+                                let scrim_bounds = header::sticky_buffer_header_scrim_bounds(
+                                    origin,
+                                    hitbox.bounds.size.width,
+                                    right_margin,
+                                    line_height,
+                                    self.split_side,
+                                    window,
+                                );
+                                if !scrim_bounds.is_empty() {
+                                    raw_animation_occluders.push(scrim_bounds);
+                                }
+                            }
+                            if header::shows_buffer_header_background(cx) {
+                                let card_bounds = header::buffer_header_card_bounds(
+                                    origin,
+                                    hitbox.bounds.size.width,
+                                    right_margin,
+                                    false,
+                                    line_height,
+                                    self.split_side,
+                                    window,
+                                );
+                                if !card_bounds.is_empty() {
+                                    raw_animation_occluders.push(card_bounds);
+                                }
                             }
                         }
                         let mut right = clipped.right();
@@ -11338,21 +11341,6 @@ pub(crate) enum BlockOcclusion {
     None,
     BufferHeader(Size<Pixels>),
     FullBounds(Size<Pixels>),
-}
-
-#[derive(Clone, Copy)]
-enum StickyHeaderOcclusion<'a> {
-    ByBufferId(BufferId),
-    ByExcerpt(&'a multi_buffer::ExcerptBoundaryInfo),
-}
-
-impl StickyHeaderOcclusion<'_> {
-    fn hides_inline_header(self, excerpt: &multi_buffer::ExcerptBoundaryInfo) -> bool {
-        match self {
-            Self::ByBufferId(buffer_id) => buffer_id == excerpt.buffer_id(),
-            Self::ByExcerpt(sticky_excerpt) => sticky_excerpt == excerpt,
-        }
-    }
 }
 
 pub(crate) struct BlockLayout {

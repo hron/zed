@@ -544,9 +544,6 @@ impl AxisSpring {
         self.current = value;
         self.spring.position = self.target - value;
         self.spring.velocity = 0.0;
-        if self.animation_length <= 0.0 && self.spring.position.abs() >= SPRING_RESET_EPSILON {
-            self.animation_length = ANIMATION_LENGTH_SECONDS;
-        }
     }
 
     fn sync_target(&mut self, target: f32) {
@@ -573,9 +570,6 @@ impl AxisSpring {
 
     fn update(&mut self, elapsed_seconds: f32) -> bool {
         self.spring.update(elapsed_seconds, self.animation_length);
-        if self.spring.position == 0.0 && self.spring.velocity == 0.0 {
-            self.animation_length = 0.0;
-        }
         self.current = self.target - self.spring.position;
         self.is_active()
     }
@@ -720,8 +714,8 @@ impl RectangleAnimation {
         occluders: &Occluders,
         scale_factor: f32,
     ) {
-        let size_animating = (self.width.target - self.width.current).abs() > f32::EPSILON
-            || (self.height.target - self.height.current).abs() > f32::EPSILON;
+        let size_animating =
+            self.width.target != self.width.current || self.height.target != self.height.current;
         if (occluders.is_empty() && !size_animating) || visible_device.is_empty() {
             return;
         }
@@ -787,7 +781,7 @@ impl RectangleAnimation {
                             current_device.span(false),
                         )
                     };
-                    if (axis.target - axis.current).abs() <= f32::EPSILON {
+                    if axis.target == axis.current {
                         continue;
                     }
                     let current_size_device = (current_end - current_start).max(1.0);
@@ -817,10 +811,10 @@ impl RectangleAnimation {
                         ((edge - current_size_device) / scale_factor + current_size / 2.0)
                             .clamp(axis.target, axis.current)
                     };
-                    let displacement = (new_center - axis.current).abs();
-                    if displacement <= f32::EPSILON {
+                    if new_center == axis.current {
                         continue;
                     }
+                    let displacement = (new_center - axis.current).abs();
 
                     let mut candidate = *self;
                     if vertical {
@@ -905,12 +899,11 @@ impl RectangleAnimation {
                 };
                 geometry_with_size(self.center_x.current, self.center_y.current, width, height)
             };
-            ((axis.target - axis.current).abs() > f32::EPSILON && is_satisfied(make(axis.target)))
-                .then(|| {
-                    minimal_monotonic_value(axis.current, axis.target, |value| {
-                        is_satisfied(make(value))
-                    })
+            (axis.target != axis.current && is_satisfied(make(axis.target))).then(|| {
+                minimal_monotonic_value(axis.current, axis.target, |value| {
+                    is_satisfied(make(value))
                 })
+            })
         };
 
         match (size_candidate(false), size_candidate(true)) {
@@ -935,6 +928,66 @@ impl RectangleAnimation {
             (None, None) => {}
         }
 
+        // Before advancing all 4 axes together, check whether advancing a single axis jointly with
+        // its own size satisfies visibility (e.g. an oversized cursor shrinking in a narrow pane)
+        // so an unoccluded orthogonal axis is never prematurely snapped.
+        let axis_pair_candidate = |vertical: bool| {
+            let (center, size) = if vertical {
+                (self.center_y, self.height)
+            } else {
+                (self.center_x, self.width)
+            };
+            if center.target == center.current && size.target == size.current {
+                return None;
+            }
+            let make = |fraction: f32| {
+                let next_center = lerp_endpoint(center.current, center.target, fraction);
+                let next_size = lerp_endpoint(size.current, size.target, fraction);
+                if vertical {
+                    geometry_with_size(
+                        self.center_x.current,
+                        next_center,
+                        self.width.current,
+                        next_size,
+                    )
+                } else {
+                    geometry_with_size(
+                        next_center,
+                        self.center_y.current,
+                        next_size,
+                        self.height.current,
+                    )
+                }
+            };
+            is_satisfied(make(1.0))
+                .then(|| minimal_monotonic_value(0.0, 1.0, |fraction| is_satisfied(make(fraction))))
+        };
+
+        let chosen_pair = match (axis_pair_candidate(false), axis_pair_candidate(true)) {
+            (Some(horizontal), Some(vertical)) => Some(if horizontal <= vertical {
+                (false, horizontal)
+            } else {
+                (true, vertical)
+            }),
+            (Some(horizontal), None) => Some((false, horizontal)),
+            (None, Some(vertical)) => Some((true, vertical)),
+            (None, None) => None,
+        };
+        if let Some((vertical, fraction)) = chosen_pair {
+            let (center, size) = if vertical {
+                (&mut self.center_y, &mut self.height)
+            } else {
+                (&mut self.center_x, &mut self.width)
+            };
+            for axis in [center, size] {
+                let next = lerp_endpoint(axis.current, axis.target, fraction);
+                if next != axis.current {
+                    axis.set_current(next);
+                }
+            }
+            return;
+        }
+
         // Coordinated monotonic fallback along (center_x, center_y, width, height) -> target.
         // Guaranteed to satisfy visibility because fraction == 1.0 equals target.
         let fraction = minimal_monotonic_value(0.0, 1.0, |fraction| {
@@ -952,7 +1005,7 @@ impl RectangleAnimation {
             &mut self.height,
         ] {
             let next = lerp_endpoint(axis.current, axis.target, fraction);
-            if (next - axis.current).abs() > f32::EPSILON {
+            if next != axis.current {
                 axis.set_current(next);
             }
         }
@@ -1022,8 +1075,12 @@ fn constrain_axis_to_viewport(
     };
 
     if min_origin > max_origin {
-        min_origin = visible_min + 1.0 - current_size_device;
-        max_origin = visible_max - 1.0;
+        let min_visible = visible_min + 1.0 - current_size_device;
+        let max_visible = visible_max - 1.0;
+        (min_origin, max_origin) = (
+            max_origin.clamp(min_visible, max_visible),
+            min_origin.clamp(min_visible, max_visible),
+        );
     }
 
     let clamped_origin = current_origin.clamp(min_origin, max_origin);
@@ -1041,7 +1098,7 @@ fn constrain_axis_to_viewport(
     let monotonic_center =
         desired_center.clamp(axis.current.min(axis.target), axis.current.max(axis.target));
     if is_visible(monotonic_center, current_size) {
-        if (monotonic_center - axis.current).abs() > f32::EPSILON {
+        if monotonic_center != axis.current {
             axis.set_current(monotonic_center);
         }
         return;
@@ -1053,17 +1110,12 @@ fn constrain_axis_to_viewport(
         let new_size = minimal_monotonic_value(size_axis.current, size_axis.target, |size| {
             is_visible(monotonic_center, size)
         });
-        if (monotonic_center - axis.current).abs() > f32::EPSILON {
+        if monotonic_center != axis.current {
             axis.set_current(monotonic_center);
         }
-        if (new_size - size_axis.current).abs() > f32::EPSILON {
+        if new_size != size_axis.current {
             size_axis.set_current(new_size);
         }
-        return;
-    }
-
-    if (desired_center - axis.current).abs() > f32::EPSILON {
-        axis.set_current(desired_center);
     }
 }
 
@@ -2488,16 +2540,6 @@ mod tests {
             (100.004, velocity_before, ANIMATION_LENGTH_SECONDS)
         );
 
-        let mut short_spring = AxisSpring::default();
-        short_spring.snap(0.0);
-        short_spring.retarget(2.0, SHORT_ANIMATION_LENGTH_SECONDS, true);
-        for _ in 0..10 {
-            short_spring.update(0.016);
-        }
-        assert_eq!(short_spring.animation_length, 0.0);
-        short_spring.set_current(1.0);
-        assert_eq!(short_spring.animation_length, ANIMATION_LENGTH_SECONDS);
-
         for (start, mid, final_size, retarget_ms, test_height) in [
             (8.0_f32, 16.0, 8.0, 16_u64, false),
             (32.0, 8.0, 16.0, 28, false),
@@ -2763,19 +2805,38 @@ mod tests {
         }
 
         // Corner (width, height) shrinking with empty occluders stays >=50% exposed.
-        let mut corner_shrink =
-            NoTrailHarness::simple((200.0, 200.0), 1.0, rectangle(160.0, 160.0, 32.0, 32.0));
-        let first = corner_shrink
-            .jump(1, 1, rectangle(192.0, 192.0, 8.0, 8.0), 0)
-            .unwrap();
-        corner_shrink.assert_not_covered(first, "corner shrink frame 0");
-        corner_shrink.assert_animates_uncovered(16, "corner shrink");
+        NoTrailHarness::simple((200.0, 200.0), 1.0, rectangle(160.0, 160.0, 32.0, 32.0))
+            .check_trajectory(rectangle(192.0, 192.0, 8.0, 8.0), 16, "corner shrink");
 
-        // AxisSpring::set_current assigns a positive duration on a non-retargeted axis.
-        let mut spring = AxisSpring::default();
-        spring.snap(-4.0);
-        spring.set_current(-3.0);
-        assert!(spring.update(0.016) && spring.current > -4.0 && spring.current < -3.0);
+        // Oversized cursor shrinking into a narrow pane maximizes viewport coverage and uses
+        // single-axis (center_x, width) fallback without snapping the unoccluded vertical axis.
+        for (pane_width, target_x, label) in [
+            (24.0_f32, 8.0_f32, "oversized cursor 24px pane"),
+            (10.0, 1.0, "oversized cursor 10px pane"),
+        ] {
+            let mut oversized =
+                NoTrailHarness::simple((pane_width, 600.0), 1.0, rectangle(-40.0, 0.0, 32.0, 23.0));
+            let first = oversized
+                .jump(1, 1, rectangle(target_x, 400.0, 8.0, 23.0), 0)
+                .unwrap();
+            assert_eq!(first.origin.y, px(0.0), "{label}: Y should not snap");
+            oversized.assert_not_covered(first, &format!("{label} frame 0"));
+            oversized.assert_animates_uncovered(16, label);
+        }
+
+        // 1-ULP step (< f32::EPSILON) across a 1.75x half-pixel viewport edge snaps X cleanly.
+        let half = -1.5_f32 / 1.75;
+        let mut ulp_viewport = NoTrailHarness::simple(
+            (400.0, 600.0),
+            1.75,
+            rectangle(half.next_down(), 0.0, 1.0, 23.0),
+        );
+        let first = ulp_viewport
+            .jump(1, 1, rectangle(half, 200.0, 1.0, 23.0), 0)
+            .unwrap();
+        assert_eq!(first.origin.y, px(0.0));
+        ulp_viewport.assert_not_covered(first, "1-ULP viewport frame 0");
+        ulp_viewport.assert_animates_uncovered(16, "1-ULP viewport");
 
         // Relaxing dynamic edge insets (minimap/scrollbars) does not snap an active animation.
         for (start, target, inset_bounds, full_bounds) in [
@@ -2891,6 +2952,24 @@ mod tests {
         NoTrailHarness::simple((800.0, 600.0), 1.0, rect(50.0, 23.0, 2.0, 23.0))
             .with_occluders(&[(4.0, 50.0, 792.0, 38.0), (0.0, 92.0, 800.0, 115.0)])
             .check_trajectory(rect(50.0, 253.0, 2.0, 23.0), 30, "header + block gap");
+        // Sub-pixel starting size (0.4px -> 0dp) grows into visibility instead of returning early.
+        NoTrailHarness::simple((400.0, 300.0), 1.0, rect(50.0, 50.0, 0.4, 23.0)).check_trajectory(
+            rect(50.0, 200.0, 8.0, 23.0),
+            16,
+            "sub-pixel starting width",
+        );
+
+        // 1-ULP step (< f32::EPSILON) across an occluder half-pixel boundary exits X without moving Y.
+        let mut ulp_occluder =
+            NoTrailHarness::simple((400.0, 300.0), 1.0, rect(-0.5, 0.0, 1.0, 23.0))
+                .with_visible((-10.0, 0.0, 410.0, 300.0))
+                .with_occluders(&[(0.0, 0.0, 400.0, 40.0)]);
+        let first = ulp_occluder
+            .jump(1, 1, rect((-0.5_f32).next_down(), 100.0, 1.0, 23.0), 0)
+            .unwrap();
+        assert_eq!(first.origin.y, px(0.0));
+        ulp_occluder.assert_not_covered(first, "1-ULP occluder frame 0");
+        ulp_occluder.assert_animates_uncovered(16, "1-ULP occluder");
 
         // Diagonal move across a partial-width occluder exits horizontally without snapping Y.
         for (target_y, max_intermediate_y) in [(150.0_f32, 149.0_f32), (185.0, 180.0)] {
@@ -2905,13 +2984,27 @@ mod tests {
             assert!(next_frame.origin.y < px(max_intermediate_y));
         }
 
-        // Exact frame-0 exit selection: multi-occluder ranking & 4-direction >50% threshold.
+        // Exact frame-0 exit selection: multi-occluder ranking, disjoint spans & 4-direction >50% threshold.
         NoTrailHarness::simple((400.0, 350.0), 1.0, rect(102.0, 20.0, 8.0, 23.0))
             .with_occluders(&[(100.0, 0.0, 14.0, 250.0)])
             .check_exit(
                 rect(220.0, 280.0, 8.0, 23.0),
                 (114.0, 20.0),
                 "tall narrow vertical",
+            );
+        NoTrailHarness::simple((400.0, 300.0), 1.0, rect(150.0, 150.0, 8.0, 23.0))
+            .with_occluders(&[(100.0, 100.0, 100.0, 100.0)])
+            .check_exit(
+                rect(250.0, 190.0, 8.0, 23.0),
+                (200.0, 150.0),
+                "full_clear tie-break",
+            );
+        NoTrailHarness::simple((400.0, 300.0), 1.0, rect(50.0, 0.0, 8.0, 23.0))
+            .with_occluders(&[(0.0, 0.0, 400.0, 5.0), (0.0, 18.0, 400.0, 5.0)])
+            .check_exit(
+                rect(50.0, 100.0, 8.0, 23.0),
+                (50.0, 0.0),
+                "union_area disjoint vertical spans",
             );
         NoTrailHarness::simple((400.0, 350.0), 1.0, rect(110.0, 150.0, 8.0, 23.0))
             .with_occluders(&[(100.0, 100.0, 50.0, 100.0), (100.0, 200.0, 90.0, 100.0)])

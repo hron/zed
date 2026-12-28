@@ -4327,6 +4327,47 @@ fn settle_cursor_animation(editor: &Entity<Editor>, visual_cx: &mut gpui::Visual
     }
 }
 
+fn opaque_quad_bounds(quad: &gpui::Quad) -> Option<Bounds<gpui::ScaledPixels>> {
+    if let Some(color) = quad.background.as_solid() {
+        return color
+            .is_opaque()
+            .then(|| quad.bounds.intersect(&quad.content_mask.bounds));
+    }
+    #[derive(serde::Deserialize)]
+    struct GradientBackground {
+        tag: String,
+        gradient_angle_or_pattern_height: f32,
+        colors: [gpui::LinearColorStop; 2],
+    }
+    let parsed: GradientBackground =
+        serde_json::from_value(serde_json::to_value(quad.background).ok()?).ok()?;
+    if parsed.tag != "LinearGradient" {
+        return None;
+    }
+    let [start, end] = parsed.colors;
+    let angle = parsed.gradient_angle_or_pattern_height.rem_euclid(360.0);
+    let solid_bounds = if angle == 0.0 && end.color.is_opaque() && end.percentage < 1.0 {
+        Bounds::new(
+            quad.bounds.origin,
+            size(
+                quad.bounds.size.width,
+                quad.bounds.size.height * (1.0 - end.percentage),
+            ),
+        )
+    } else if angle == 180.0 && start.color.is_opaque() && start.percentage > 0.0 {
+        Bounds::new(
+            quad.bounds.origin,
+            size(
+                quad.bounds.size.width,
+                quad.bounds.size.height * start.percentage,
+            ),
+        )
+    } else {
+        return None;
+    };
+    Some(solid_bounds.intersect(&quad.content_mask.bounds))
+}
+
 fn assert_painted_cursor_visible(
     editor: &Entity<Editor>,
     window: &Window,
@@ -4382,14 +4423,11 @@ fn assert_painted_cursor_visible(
     let occluding_quads: Vec<Bounds<gpui::ScaledPixels>> = painted_quads
         .iter()
         .enumerate()
-        .filter(|(index, quad)| {
-            (quad.order, *index) > (cursor_quad.order, cursor_index)
-                && quad
-                    .background
-                    .as_solid()
-                    .is_some_and(|color| color.is_opaque())
+        .filter_map(|(index, quad)| {
+            ((quad.order, index) > (cursor_quad.order, cursor_index))
+                .then(|| opaque_quad_bounds(quad))
+                .flatten()
         })
-        .map(|(_, quad)| quad.bounds.intersect(&quad.content_mask.bounds))
         .filter(|bounds| !bounds.is_empty() && bounds.intersects(&visible_cursor))
         .collect();
 
@@ -4527,7 +4565,10 @@ fn assert_repeated_moves_stay_visible(
             step_action(step, editor, window, cx)
         });
         for subframe in 0..subframes {
-            draw_editor_frame(visual_cx, (subframe > 0).then_some(frame_millis));
+            // `update_in` already draws frame 0 via GPUI test-mode `flush_effects`.
+            if subframe > 0 {
+                draw_editor_frame(visual_cx, Some(frame_millis));
+            }
             visual_cx.update(|window, cx| {
                 if subframe == 0 {
                     assert!(
@@ -4557,7 +4598,6 @@ fn assert_monotonic_visible_frames(
     intermediate_range: Option<(f32, f32)>,
     label: &str,
 ) {
-    draw_editor_frame(visual_cx, None);
     let mut consecutive_sliver_frames = 0;
     let mut previous_top = visual_cx.update(|window, cx| {
         assert!(
@@ -4764,26 +4804,11 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                 (wide_base.as_str(), wide_current.as_str())
             };
             let end_row = if is_page_down { 6 } else { 1 };
-            let mut first_buffer_and_diff = None;
             for index in 0..16 {
-                // Reuse Buffer 0 at index 2 (Buffer A -> Buffer B -> Buffer A) in the 1.5x split
-                // fixture to cover non-adjacent excerpts sharing a BufferId.
-                let (buffer, diff) = if !is_page_down && index == 2 {
-                    first_buffer_and_diff.clone().unwrap()
-                } else {
-                    let buffer = visual_cx.new(|cx| Buffer::local(current_text.to_string(), cx));
-                    let diff = visual_cx.new(|cx| {
-                        BufferDiff::new_with_base_text(
-                            base_text,
-                            &buffer.read(cx).text_snapshot(),
-                            cx,
-                        )
-                    });
-                    if index == 0 {
-                        first_buffer_and_diff = Some((buffer.clone(), diff.clone()));
-                    }
-                    (buffer, diff)
-                };
+                let buffer = visual_cx.new(|cx| Buffer::local(current_text.to_string(), cx));
+                let diff = visual_cx.new(|cx| {
+                    BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
+                });
                 splittable.update(visual_cx, |splittable, cx| {
                     splittable.update_excerpts_for_path(
                         PathKey::sorted(index),
@@ -5033,26 +5058,6 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                 }
                 assert!(saw_gliding_past_header_edge);
 
-                // Non-adjacent excerpts sharing BufferId (Buffer A at row 0 & row 8): while
-                // excerpt 0 is sticky, excerpt 2's inline header at row 8 must still occlude.
-                rhs_editor.update_in(visual_cx, |editor, window, cx| {
-                    editor.set_scroll_position(gpui::point(0.0, 0.5), window, cx);
-                    select_display_point(editor, 6, 4, window, cx);
-                });
-                settle_cursor_animation(&rhs_editor, visual_cx);
-                rhs_editor.update_in(visual_cx, |editor, window, cx| {
-                    select_display_point(editor, 10, 4, window, cx);
-                });
-                assert_monotonic_visible_frames(
-                    &rhs_editor,
-                    visual_cx,
-                    rhs_cursor_color,
-                    8,
-                    true,
-                    None,
-                    "split duplicate BufferId inline header",
-                );
-
                 // Fractional unsnapped scroll straddling DisplayRow(4) within 0.5dp: snapped
                 // scroll rounds to 4.0 while SplitBufferHeadersElement paints row 4 inline.
                 let straddle_scroll_y =
@@ -5066,12 +5071,22 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
                     editor.set_scroll_position(gpui::point(0.0, straddle_scroll_y), window, cx);
                     select_display_point(editor, 6, 4, window, cx);
                 });
-                draw_editor_frame(visual_cx, None);
-                assert_cursor_visible(
+                assert!(
+                    visual_cx
+                        .read(|cx| rhs_editor.read(cx).cursor_animations.has_active_animation()),
+                    "fractional straddle-scroll move should animate rather than snap"
+                );
+                let straddle_frame = assert_cursor_visible(
                     visual_cx,
                     &rhs_editor,
                     rhs_cursor_color,
                     "split fractional scroll straddling header row",
+                );
+                let target_row_top_dp = 2.0 * f32::from(line_height) * scale;
+                assert!(
+                    straddle_frame.top().0 < target_row_top_dp - 1.0,
+                    "expected cursor at inline header exit strictly above row 6 ({target_row_top_dp}), got {:?}",
+                    straddle_frame.top()
                 );
             }
         }
@@ -5193,11 +5208,14 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         );
         assert!(final_cursor.left() < header_right_dev && final_cursor.right() > header_right_dev);
 
-        // Sticky buffer header constrains only its 2D horizontal span: a Bar cursor in the right
-        // padding strip outside the sticky header card isn't over-clamped below `card.bottom()`.
+        // Sticky buffer header constrains only its true opaque 2D regions:
+        // (a) a Bar cursor in the right padding strip below the 0.8*lh solid scrim is not
+        //     falsely clamped below `card.bottom()`;
+        // (b) moving down from offscreen top through that same right strip exits past the
+        //     full-width 0.8*lh opaque gradient scrim instead of hiding behind it.
         editor_cx.update_editor(|editor, window, cx| {
             editor.set_cursor_shape(CursorShape::Bar, cx);
-            editor.set_scroll_position(gpui::point(0.0, 1.5), window, cx);
+            editor.set_scroll_position(gpui::point(0.0, 1.0), window, cx);
             select_display_point(editor, 2, 101, window, cx);
         });
         settle_cursor_animation(&editor, &mut editor_cx);
@@ -5223,18 +5241,33 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         });
         editor_cx
             .update_editor(|editor, window, cx| select_display_point(editor, 8, 101, window, cx));
-        draw_editor_frame(&mut editor_cx, None);
         let first_frame = assert_cursor_visible(
             &mut editor_cx,
             &editor,
             cursor_color,
-            "sticky right-strip frame 0",
+            "sticky right-strip below scrim frame 0",
         );
         assert!(first_frame.top().0 < sticky_bottom_dp);
+
+        editor_cx.update_editor(|editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0.0, 3.5), window, cx);
+            select_display_point(editor, 2, 101, window, cx);
+        });
+        settle_cursor_animation(&editor, &mut editor_cx);
+        editor_cx
+            .update_editor(|editor, window, cx| select_display_point(editor, 8, 101, window, cx));
+        assert!(editor_cx.read(|cx| editor.read(cx).cursor_animations.has_active_animation()));
+        assert_cursor_visible(
+            &mut editor_cx,
+            &editor,
+            cursor_color,
+            "sticky right-strip through opaque scrim frame 0",
+        );
         enable_no_trail_cursor_animation(cx);
     }
 
-    // 7. Transparent window with non-opaque subheader background lets cursor glide through header.
+    // 7. Blurred transparent-card theme: cursor glides through translucent inline headers, while
+    // sticky headers with an opaque `editor_background` still occlude their full-width top scrim.
     {
         let previous_theme = set_test_theme(cx, |theme| {
             theme.styles.window_background_appearance = gpui::WindowBackgroundAppearance::Blurred;
@@ -5242,19 +5275,21 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         });
         let (mut editor_cx, line_height, cursor_color) = setup_no_trail_multibuffer(
             cx,
-            ["«line»"; 2],
+            ["«l1\nl2\nl3\nl4»"; 3],
             1.0,
             12.0,
             CursorShape::Bar,
             |_, _, _| {},
         );
         let editor = editor_cx.editor.clone();
+        editor_cx
+            .update_editor(|editor, window, cx| select_display_point(editor, 5, 0, window, cx));
+        settle_cursor_animation(&editor, &mut editor_cx);
         let start_top =
             assert_cursor_visible(&mut editor_cx, &editor, cursor_color, "transparent start").top();
         editor_cx.update_editor(|editor, window, cx| {
             editor.move_down(&Default::default(), window, cx);
         });
-        draw_editor_frame(&mut editor_cx, None);
         let mut saw_inside_header = false;
         let header_top = start_top + gpui::ScaledPixels(f32::from(line_height));
         let header_bottom = header_top + gpui::ScaledPixels(f32::from(line_height) * 2.0);
@@ -5268,6 +5303,28 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
             }
         }
         assert!(saw_inside_header);
+
+        // Even with a translucent header card, the sticky header's opaque `editor_background`
+        // gradient scrim still occludes the top 0.8*lh.
+        editor_cx.update_editor(|editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0.0, 3.0), window, cx);
+            select_display_point(editor, 2, 0, window, cx);
+        });
+        settle_cursor_animation(&editor, &mut editor_cx);
+        editor_cx
+            .update_editor(|editor, window, cx| select_display_point(editor, 8, 0, window, cx));
+        assert!(editor_cx.read(|cx| editor.read(cx).cursor_animations.has_active_animation()));
+        assert!(editor_cx.update(|window, _| {
+            window.painted_quads().iter().any(|quad| {
+                quad.background.as_solid().is_none() && opaque_quad_bounds(quad).is_some()
+            })
+        }));
+        assert_cursor_visible(
+            &mut editor_cx,
+            &editor,
+            cursor_color,
+            "blurred theme sticky scrim frame 0",
+        );
         cx.update(|cx| theme::GlobalTheme::update_theme(cx, previous_theme));
     }
 }

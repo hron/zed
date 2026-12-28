@@ -176,7 +176,7 @@ impl EditorElement {
                     .bg(linear_gradient(
                         0.,
                         linear_color_stop(editor_bg_color.opacity(0.), 0.),
-                        linear_color_stop(editor_bg_color, 0.6),
+                        linear_color_stop(editor_bg_color, STICKY_HEADER_SCRIM_OPAQUE_STOP),
                     ))
                     .absolute()
                     .top_0(),
@@ -648,9 +648,56 @@ pub(super) fn sticky_buffer_header_origin(
     origin
 }
 
+pub(super) const STICKY_HEADER_SCRIM_OPAQUE_STOP: f32 = 0.6;
+
 pub(super) fn shows_buffer_header_background(cx: &App) -> bool {
     cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque
         || cx.theme().colors().editor_subheader_background.is_opaque()
+}
+
+fn snapped_header_width(
+    width: Pixels,
+    right_margin: Pixels,
+    right_margin_in_taffy_padding: bool,
+    split_side: Option<SplitSide>,
+    window: &Window,
+) -> Pixels {
+    // Inline single-pane headers apply `right_margin` as Taffy padding (pre-snapped before
+    // subtracting from width), whereas sticky headers and `SplitBufferHeadersElement` subtract
+    // `right_margin` from `available_width` before Taffy snaps the far edge.
+    match split_side {
+        Some(SplitSide::Left) => window.pixel_snap(width),
+        None | Some(SplitSide::Right) => {
+            if right_margin_in_taffy_padding {
+                (window.pixel_snap(width) - window.pixel_snap(right_margin)).max(Pixels::ZERO)
+            } else {
+                window.pixel_snap((width - right_margin).max(Pixels::ZERO))
+            }
+        }
+    }
+}
+
+pub(super) fn sticky_buffer_header_scrim_bounds(
+    origin: gpui::Point<Pixels>,
+    width: Pixels,
+    right_margin: Pixels,
+    line_height: Pixels,
+    split_side: Option<SplitSide>,
+    window: &Window,
+) -> Bounds<Pixels> {
+    let snapped_origin_x = window.pixel_snap(origin.x);
+    let snapped_origin_y = window.pixel_snap(origin.y);
+    let snapped_width = snapped_header_width(width, right_margin, false, split_side, window);
+    let snapped_height = window.pixel_snap(FILE_HEADER_HEIGHT as f32 * line_height);
+    // At angle 0 deg, GPUI's gradient shader reaches `t == 1.0` (solid `editor_background`) across
+    // the top `1.0 - STICKY_HEADER_SCRIM_OPAQUE_STOP` fraction of the full-width header box.
+    Bounds {
+        origin: point(snapped_origin_x, snapped_origin_y),
+        size: size(
+            snapped_width,
+            snapped_height * (1.0 - STICKY_HEADER_SCRIM_OPAQUE_STOP),
+        ),
+    }
 }
 
 pub(super) fn buffer_header_card_bounds(
@@ -664,19 +711,13 @@ pub(super) fn buffer_header_card_bounds(
 ) -> Bounds<Pixels> {
     let snapped_origin_x = window.pixel_snap(origin.x);
     let snapped_origin_y = window.pixel_snap(origin.y);
-    // Inline single-pane headers apply `right_margin` as Taffy padding (pre-snapped before
-    // subtracting from width), whereas sticky headers and `SplitBufferHeadersElement` subtract
-    // `right_margin` from `available_width` before Taffy snaps the far edge.
-    let snapped_inner_width = match split_side {
-        Some(SplitSide::Left) => window.pixel_snap(width),
-        None | Some(SplitSide::Right) => {
-            if right_margin_in_taffy_padding {
-                (window.pixel_snap(width) - window.pixel_snap(right_margin)).max(Pixels::ZERO)
-            } else {
-                window.pixel_snap((width - right_margin).max(Pixels::ZERO))
-            }
-        }
-    };
+    let snapped_inner_width = snapped_header_width(
+        width,
+        right_margin,
+        right_margin_in_taffy_padding,
+        split_side,
+        window,
+    );
     let snapped_height = window.pixel_snap(FILE_HEADER_HEIGHT as f32 * line_height);
     let snapped_padding = window.pixel_snap(BUFFER_HEADER_PADDING.to_pixels(window.rem_size()));
     let left_padding = match split_side {
